@@ -1070,7 +1070,9 @@ def main():
         line = max(getattr(d, "geoms", [d]), key=lambda g: g.area).simplify(5).exterior.coords
         areas.append({"id": c, "name": f"{int(c[-2:])}e", "bbox": [round(v, 5) for v in (w, s, e, n)],
                       "ring": [[round(q, 5) for q in TO_WGS(*xy[:2])] for xy in line]})
-    data = {"generated": dt.date.today().isoformat(), "areas": areas, "venues": venues}
+    union = unary_union([d.buffer(2) for d in districts.values()]).buffer(-2).simplify(5)     # outer edge only
+    edge = [[[round(q, 5) for q in TO_WGS(*xy[:2])] for xy in g.exterior.coords] for g in getattr(union, "geoms", [union])]
+    data = {"generated": dt.date.today().isoformat(), "areas": areas, "outline": edge, "venues": venues}
     file.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
     config.VENUE_POINTS.write_text(json.dumps(
         [{"id": v["id"], "points": [[round(x, 2), round(y, 2)] for x, y in p]} for v, p in zip(venues, points)]))

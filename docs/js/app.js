@@ -388,7 +388,7 @@ function initMap() {
     map.addSource('names', { type: 'geojson', data: empty });
     map.addSource('marks', { type: 'geojson', data: empty });
     if (M.areas?.length) {
-      map.addSource('area', { type: 'geojson', data: outline(M.areas) });
+      map.addSource('area', { type: 'geojson', data: outline(M.areas, M.outline) });
       map.addLayer({ id: 'area', type: 'line', source: 'area', layout: { 'line-cap': 'round' }, paint: { 'line-color': '#1f6b4c', 'line-width': 2.5, 'line-dasharray': [2, 2.2], 'line-opacity': 0.75 } });
     }
     map.addLayer({ id: 'marks-ref', type: 'circle', source: 'marks', filter: ['!=', ['get', 'p'], 'sel'], paint: { 'circle-radius': ['match', ['get', 'p'], 'me', 8, 7], 'circle-color': '#1d3c8f', 'circle-stroke-color': '#fff', 'circle-stroke-width': 3 } });

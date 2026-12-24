@@ -217,6 +217,7 @@ export async function loadModel(baseUrl) {
     get('venues.json', 'json'), get('horizon.json', 'json'), get('horizon.bin', 'arrayBuffer'),
   ]);
   const m = new Model(v.venues, meta, new Uint8Array(bin), v.areas || []);
+  m.outline = v.outline;                                 // outer edge of all districts
   m.generated = v.generated;
   return m;
 }

@@ -10,8 +10,9 @@ const inRing = (r, x, y) => {
 export const inArea = (areas, lon, lat) => !areas.length || areas.some((a) => (a.ring ? inRing(a.ring, lon, lat)
   : lon >= a.bbox[0] && lat >= a.bbox[1] && lon <= a.bbox[2] && lat <= a.bbox[3]));
 
-/** Outline as GeoJSON. Overlapping boxes become one shape: only the edges between inside and outside are drawn. */
-export function outline(areas) {
+/** Outline as GeoJSON: the outer `edge` of all districts from venues.json, else from the areas. Overlapping boxes become one shape: only the edges between inside and outside are drawn. */
+export function outline(areas, edge) {
+  if (edge?.length) return { type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: edge } };
   const lines = areas.filter((a) => a.ring).map((a) => a.ring);
   const boxes = areas.filter((a) => !a.ring && a.bbox).map((a) => a.bbox);
   const xs = [...new Set(boxes.flatMap((b) => [b[0], b[2]]))].sort((a, b) => a - b), ys = [...new Set(boxes.flatMap((b) => [b[1], b[3]]))].sort((a, b) => a - b);
