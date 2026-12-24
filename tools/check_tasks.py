@@ -1,7 +1,7 @@
 """Real tasks, keyboard, failures and speed.
 
 .venv/bin/python tools/check_tasks.py OUTDIR [--browser chrome|webkit|firefox] [--stub] [group ...]
-Without a group: all groups at the same time as own processes, each with its own folder, then `speed` alone.
+Without a group: all groups at the same time as own processes, each with its own folder, then `perf` and `speed` alone.
 """
 import functools
 import json
@@ -635,6 +635,32 @@ def view3d_errors(b):
     ok("3D: map and errors after that", not m.errs and m.evaluate("!__app.map.getCanvas().getContext('webgl2').isContextLost()"), m.errs)
 
 
+def perf(b):
+    """The measuring display: only with ?perf=1, runs by itself, gives a text."""
+    n = page(b, hash_="#d=2026-06-15&t=17:00", prep=sunny)
+    n.click("#list .row >> nth=0"); n.wait_for_timeout(500); n.click("#open3d"); n.wait_for_selector("#v3mode"); n.wait_for_timeout(800)
+    ok("perf: a normal user never loads it", not n.evaluate("performance.getEntriesByType('resource').some(r=>r.name.includes('perf.js'))") and not n.locator("#perf").count() and "[native code]" in n.evaluate("requestAnimationFrame.toString()"))
+    cx = b.new_context(viewport={"width": 412, "height": 923}, device_scale_factor=3, has_touch=True, locale="de-DE")
+    p = cx.new_page(); p.errs = []; out = []
+    p.on("pageerror", lambda e: p.errs.append(str(e)))
+    p.on("request", lambda r: out.append(r.url) if r.method != "GET" else None)
+    sunny(p)
+    p.goto(BASE + "?perf=1#d=2026-12-24&t=13:00"); p.wait_for_selector("#perf [data-a=go]", timeout=20000); p.wait_for_timeout(800)
+    p.screenshot(path=OUT / "perf-start.png")
+    p.click("#perf [data-a=go]"); p.wait_for_timeout(4000); p.screenshot(path=OUT / "perf-run.png")
+    p.wait_for_function("window.__perf", timeout=100000); p.wait_for_timeout(500); p.screenshot(path=OUT / "perf-done.png")
+    r = p.evaluate("window.__perf"); print(r["text"])
+    names = [[x["name"] for x in q["rows"]] for q in r["parts"]]
+    ok("perf: two runs with all steps", len(names) == 2 and all(len([x for x in q if x != "3D: Anflug"]) == 5 for q in names), names)
+    ok("perf: every step has numbers", all(x["n"] > 5 and x["fps"] and x["med"] for q in r["parts"] for x in q["rows"]))
+    ok("perf: the time of a frame has an owner", all(any(k == "App" for k, _ in x["share"]) for q in r["parts"] for x in q["rows"] if "Uhrzeit" in x["name"]), r["parts"][0]["rows"][0]["share"])
+    ok("perf: everything is put back", p.evaluate("devicePixelRatio") == 3 and "t=13:00" in p.url and p.is_hidden("#view3d"), p.url)
+    ok("perf: the page is not wider than the phone", p.evaluate("document.querySelector('#perf').scrollWidth <= innerWidth"))
+    p.click("#perf [data-a=copy]"); p.wait_for_timeout(200)
+    ok("perf: copy or marked text", re.search("Kopiert|markiert", p.inner_text("#perf p[role=status]")) is not None, p.inner_text("#perf p[role=status]"))
+    ok("perf: nothing is sent, no errors", not out and not p.errs, (out, p.errs))
+
+
 def speed(b):
     for thr in (1, 4):
         p = page(b, hash_="#d=2026-06-15&t=12:00")
@@ -650,12 +676,12 @@ def speed(b):
     print("day table:", p.evaluate("(()=>{const t=performance.now();__app.M.day('2027-05-05');return performance.now()-t})()"), "ms; data ready, map ready:", p.evaluate("['data-ready','map-ready'].map(n=>Math.round(performance.getEntriesByName(n)[0].startTime))"), "ms")
 
 
-GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, polish, view3d, view3d_errors, speed)
+GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, polish, view3d, view3d_errors, perf, speed)
 todo = ARGS[1:]
 if not todo:
     run = lambda g: subprocess.Popen([sys.executable, __file__, str(OUT / g), "--browser", BROWSER, *(["--stub"] if STUB else []), g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     bad = 0
-    for names in ([f.__name__ for f in GROUPS if f is not speed], ["speed"] if BROWSER == "chrome" else []):
+    for names in ([f.__name__ for f in GROUPS if f not in (speed, perf)], ["perf"], ["speed"] if BROWSER == "chrome" else []):
         for g, pr in [(g, run(g)) for g in names]:
             text = pr.communicate()[0]
             bad += pr.returncode != 0

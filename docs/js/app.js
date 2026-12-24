@@ -952,5 +952,6 @@ async function start() {
   }
   // for the tests in tools/
   window.__app = { S, M, wx, H, map, setTime, setDay, get D() { return D; }, get codes() { return mapCodes; }, get view() { return view; } };
+  if (params.has('perf')) import('./perf.js').then((m) => m.start(window.__app)); // measuring display for real devices
 }
 start();
