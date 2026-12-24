@@ -26,7 +26,7 @@ export function pathOf(D, i) {
 // A tablet that runs out of memory ends the whole page and loads it again, with the 3D view in the address.
 // This mark stays only then (or after a tab was ended in the background); app.js opens the chair view instead.
 const running = (on) => { try { if (on) sessionStorage.setItem('scene3d', '1'); else sessionStorage.removeItem('scene3d'); } catch { /* private mode */ } };
-addEventListener('pagehide', () => running(false));
+globalThis.addEventListener?.('pagehide', () => running(false));
 
 export class View3D {
   /** el: the empty section; onTime(min, final), onClose(), onFail(reason), onMode(mode) */
