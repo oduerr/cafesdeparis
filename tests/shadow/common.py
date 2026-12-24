@@ -2,6 +2,7 @@
 import contextlib
 import functools
 import http.server
+import os
 import pathlib
 import threading
 
@@ -28,10 +29,12 @@ def server():
 
 
 @contextlib.contextmanager
-def chrome(width=1024, height=900, dpr=1, extra=()):
+def chrome(width=1024, height=900, dpr=1, engine=None):
+    """A page in Chrome, or in the engine named in the environment: ENGINE=webkit|firefox."""
+    engine = engine or os.environ.get("ENGINE", "chromium")
     with sync_playwright() as p:
-        b = p.chromium.launch(channel="chrome", headless=True,
-                              args=["--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist", *extra])
+        b = getattr(p, engine).launch(**({"channel": "chrome", "args": ["--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist"]}
+                                         if engine == "chromium" else {}))
         page = b.new_page(viewport={"width": width, "height": height}, device_scale_factor=dpr)
         page.logs = []
         page.on("console", lambda m: page.logs.append(f"{m.type}: {m.text}"))

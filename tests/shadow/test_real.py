@@ -1,7 +1,8 @@
 """Independent check with real data: the layer against a plain ray march through the 0.5 m
 surface model in Lambert-93 (data/build), at random points. This also covers the tiles.
 
-.venv/bin/python tests/shadow/test_real.py
+.venv/bin/python tests/shadow/test_real.py [--lod=1] [--js=<other module> --tiles=<other tiles>]
+--lod=1 or 2: the reduced levels of the zoomed-out map.
 """
 import base64
 import json
@@ -18,7 +19,10 @@ PLACES = {"voltaire": (2.3800, 48.8578), "gambetta": (2.3985, 48.8651), "bellevi
 W = 900
 
 
-def main():
+def main(lod=0, limit=None, **q):
+    lod = int(lod)
+    limit = limit or (0.97, 0.95, 0.9)[lod]
+    K = 65536 * 512 >> lod                       # pixels of this level across the world
     g = json.loads((ROOT / "data/build/grid.json").read_text())
     dsm = np.load(ROOT / "data/build/dsm.npy", mmap_mode="r")
     dtm = np.load(ROOT / "data/build/dtm.npy", mmap_mode="r")
@@ -30,13 +34,13 @@ def main():
     with server() as host, chrome(900, 900) as page:
         for place, (lng, lat) in PLACES.items():
             s = math.sin(math.radians(lat))
-            cx = int((lng + 180) / 360 * 65536 * 512)
-            cy = int((0.5 - math.log((1 + s) / (1 - s)) / (4 * math.pi)) * 65536 * 512)
+            cx = int((lng + 180) / 360 * K)
+            cy = int((0.5 - math.log((1 + s) / (1 - s)) / (4 * math.pi)) * K)
             conv = proj.get_factors(lng, lat).meridian_convergence     # grid north vs true north
             px = cx + rng.integers(-W // 2 + 60, W // 2 - 60, 6000)
             py = cy + rng.integers(-W // 2 + 60, W // 2 - 60, 6000)
-            lon = (px + 0.5) / (65536 * 512) * 360 - 180
-            la = np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * (py + 0.5) / (65536 * 512)))))
+            lon = (px + 0.5) / (K) * 360 - 180
+            la = np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * (py + 0.5) / (K)))))
             X, Y = to_l93.transform(lon, la)
 
             def at(a, x, y):
@@ -45,7 +49,7 @@ def main():
             for i, t in enumerate(TIMES):
                 az, el = sun(t)
                 if i == 0:
-                    open_page(page, host, base="blank", lng=lng, lat=lat, zoom=15.9, az=az, el=el)
+                    open_page(page, host, base="blank", lng=lng, lat=lat, zoom=15.9 - lod, az=az, el=el, **q)
                 else:
                     page.evaluate("([a,e]) => { shadows.setSun(a,e); return settled(); }", [az, el])
                 r = page.evaluate("([x,y,w]) => readShadow(x,y,w,w)", [cx - W // 2, cy - W // 2, W])
@@ -74,9 +78,9 @@ def main():
                 worst = min(worst, inner)
                 print(f"{place:10} {t[5:]}  el {el:5.1f}  solid shade {solid.mean():.2f}  agreement {agree:.3f}, "
                       f"on the ground {(got_s == solid)[ground].mean():.3f}, away from edges {inner:.4f}, trees {agree_t:.3f}")
-    print("ok" if worst > 0.97 else "FAILED", f"worst {worst:.4f}")
-    return 0 if worst > 0.97 else 1
+    print("ok" if worst > limit else "FAILED", f"worst {worst:.4f}")
+    return 0 if worst > limit else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(**dict(a[2:].split("=") for a in sys.argv[1:])))

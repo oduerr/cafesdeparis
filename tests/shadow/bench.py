@@ -53,4 +53,4 @@ if __name__ == "__main__":
                     r = page.evaluate(RUN, [day, pan])
                     print(f"{name:28} {label}: " + "  ".join(f"{k} {v}" for k, v in r.items()), flush=True)
                     page.evaluate("settled()")
-                print(" " * 28, page.evaluate("JSON.stringify(shadows.stats) + ' cache MB ' + (shadows._bytes/1e6).toFixed(0)"))
+                print(" " * 28, page.evaluate("JSON.stringify(shadows.stats)"))

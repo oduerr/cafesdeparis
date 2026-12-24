@@ -8,28 +8,36 @@
 //   shadows.remove();
 //
 // How it works. A MapLibre custom layer, in two passes inside MapLibre's own GL context:
-//  1. prerender: the height tiles lie in one 4096 px "atlas" texture with wrap-around
-//     addressing (tile x,y always lands in slot x mod N, y mod N). For each texel of a
-//     visible block a fragment shader walks through the atlas towards the sun and writes
-//     (shadow of solids, shadow of trees) into a shadow texture with the same addressing.
+//  1. prerender: the height tiles lie in one "atlas" texture with wrap-around addressing
+//     (tile x,y always lands in slot x mod nx, y mod ny). For each texel of a visible block
+//     a fragment shader walks through the atlas towards the sun and writes (shadow of solids,
+//     shadow of trees) into a shadow texture, which wraps around in the same way.
 //     Cells of 8x8 texels with their maximum height let the walk skip free air.
 //  2. render: the blocks of the shadow texture are drawn as map-aligned quads.
 // The shadow texture belongs to the ground and not to the screen. So panning, rotating
 // and pitching reuse it, only a change of the sun or a new block costs a walk, and the
 // cost does not depend on devicePixelRatio.
+//
+// Memory. Both textures are only as large as this screen needs. A tile is decoded in fixed
+// buffers in a worker, goes to the atlas and is forgotten. The browser's HTTP cache keeps the
+// files. A hidden page or layer gives everything back and loads again when it is shown.
 
-const Z = 16;                       // zoom of the height tiles
-const TILES = 2 ** Z;               // tiles across the world
-const TILE_PX = 512;
+const Z = 16;                       // zoom of the finest height tiles
+const TILES = 2 ** Z;               // z16 tiles across the world
+const S = 512;                      // pixels per tile, on every level
+const BLOCK = 256;                  // texels of a block, the unit of work: half a tile
 const CELL = 8;                     // texels of one coarse cell
+// What the worker delivers per tile, all Uint16: see LAYOUT there.
+const HEIGHT = S * S, GROUND = (S / 4) ** 2, COARSE = (S / CELL) ** 2 * 2;
+const TILE_BYTES = (HEIGHT + GROUND + COARSE) * 2;
+const DENSITY = 1.52;               // most texels per CSS pixel before the next coarser level takes over
 const EARTH = 40075016.686;
 const SUN_DISC = 0.0093;            // apparent diameter of the sun, rad
-const MAX_LOD = 2;                  // lod l: tiles of 512 >> l px, used around zoom 16 - l
 const RAD = Math.PI / 180;
 
 const DEFAULTS = {
   id: 'sun-shadows',
-  tilesUrl: 'tiles/',               // folder with meta.json and 16/{x}/{y}.png
+  tilesUrl: 'tiles/',               // folder with meta.json and {z}/{x}/{y}.png
   color: [44, 48, 118],             // sRGB, cool blue-violet
   opacity: 0.4,                     // of a full shadow
   duskOpacity: null,                // of the uniform dusk; null = same as opacity
@@ -40,9 +48,8 @@ const DEFAULTS = {
   edgeFade: 60,                     // metres, soft end where no height tiles exist
   dragTexels: 300000,               // above this the shadows are computed at half resolution during a drag
   refineDelay: 140,                 // ms without setSun() until full resolution returns
-  cacheBytes: 64e6,                 // decoded tiles kept in memory (least recently used go first)
-  atlasSize: 4096,                  // texels; GPU memory is about 5.5 bytes per texel
-  workers: 2,
+  cacheTiles: null,                 // decoded tiles kept beside the atlas, 0.6 MB each; null = by screen size
+  hiddenDelay: 2000,                // ms until a hidden page or layer gives its memory back
 };
 
 const mod = (a, n) => ((a % n) + n) % n;
@@ -63,16 +70,20 @@ export class ShadowLayer {
     this._treeStrength = clamp(this.options.treeStrength, 0, 1);
     this._map = null;
     this._gl = null;                // WebGL objects while the layer is on a map
-    this._tiles = new Map();        // "lod/x/y" -> {status, data, bytes, used, retryAt, tries}
-    this._bytes = 0;
-    this._extents = new Map();      // "x/y" -> box with data inside the tile, see the worker
+    this._tiles = new Map();        // "lod/x/y" -> {status, buffer, used, retryAt, tries}, only until it is in the atlas
+    this._free = [];                // buffers for the next tiles
+    this._extents = new Map();      // "lod/x/y" -> box with data inside the tile, see the worker
     this._inFlight = 0;
     this._queue = [];
     this._jobs = new Map();
     this._jobId = 0;
     this._frame = 0;
-    this.stats = { blocks: 0, uploads: 0, draft: false, lod: 0, ready: false, tilesLoaded: 0, tilesFailed: 0 };
+    this.stats = { blocks: 0, uploads: 0, draft: false, lod: 0, ready: false, tilesLoaded: 0, tilesFailed: 0, gpuMB: 0 };
     this._onStyle = () => this._attach();
+    this._onVisibility = () => {
+      this._sleepLater();
+      if (!document.hidden) this._repaint();
+    };
   }
 
   // ---- public API -------------------------------------------------------------------
@@ -81,8 +92,8 @@ export class ShadowLayer {
     if (this._map) this.remove();
     this._map = map;
     this._beforeId = beforeId;
-    this._startWorkers();
     this._loadMeta();
+    document.addEventListener('visibilitychange', this._onVisibility);
     // style.load also comes after setStyle() and after a restored WebGL context;
     // MapLibre drops custom layers in both cases, so the layer adds itself again.
     map.on('style.load', this._onStyle);
@@ -104,6 +115,7 @@ export class ShadowLayer {
 
   setVisible(visible) {
     this._visible = !!visible;
+    this._sleepLater();
     this._repaint();
     return this;
   }
@@ -128,20 +140,27 @@ export class ShadowLayer {
     this._map = null;
     clearTimeout(this._refineTimer);
     clearTimeout(this._retryTimer);
-    clearTimeout(this._metaTimer);
+    clearTimeout(this._sleepTimer);
+    document.removeEventListener('visibilitychange', this._onVisibility);
     if (map) {
       map.off('style.load', this._onStyle);
       if (map.style && map.getLayer(this.id)) map.removeLayer(this.id); // calls onRemove
     }
-    this._releaseGl();
-    for (const w of this._workers || []) w.terminate();
-    this._workers = null;
-    this._jobs.clear();
-    this._queue = [];
-    this._inFlight = 0;
-    this._tiles.clear();
-    this._bytes = 0;
+    this._sleep();
     return this;
+  }
+
+  /** Gives all memory back. The next frame that shows shadows starts again. */
+  _sleep() {
+    this._releaseGl();
+    this._stopWorkers();
+    this._tiles.clear();
+    this._free = [];
+  }
+
+  _sleepLater() {
+    clearTimeout(this._sleepTimer);
+    if (document.hidden || !this._visible) this._sleepTimer = setTimeout(() => this._sleep(), this.options.hiddenDelay);
   }
 
   // ---- attach to the map -----------------------------------------------------------
@@ -159,7 +178,7 @@ export class ShadowLayer {
         id: this.id,
         type: 'custom',
         renderingMode: '2d',
-        onAdd: (_, gl) => this._createGl(gl),
+        onAdd: () => {},
         onRemove: () => this._releaseGl(),
         prerender: (gl) => this._prerender(gl),
         render: (gl, args) => this._render(gl, args),
@@ -182,10 +201,18 @@ export class ShadowLayer {
       const res = await fetch(`${this._base}meta.json`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const meta = await res.json();
-      if (meta.z !== Z || meta.size !== TILE_PX) throw new Error(`expected z${Z} tiles of ${TILE_PX} px`);
-      this._exists = new Set(meta.tiles);
+      if (meta.z !== Z || meta.size !== S) throw new Error(`expected z${Z} tiles of ${S} px`);
+      const { xmin, xmax, ymin, ymax, tiles } = meta;
+      const levels = meta.levels || { [Z]: { xmin, xmax, ymin, ymax, tiles } };
+      this._levels = [];            // by lod: lod l = tiles of zoom 16 - l
+      for (let l = 0; levels[Z - l]; l++) this._levels[l] = { ...levels[Z - l], exists: new Set(levels[Z - l].tiles) };
       this._minHeight = Number.isFinite(meta.minHeight) ? meta.minHeight : 0;
       this._maxHeight = Number.isFinite(meta.maxHeight) ? meta.maxHeight : 400;
+      if (meta.cells) {
+        const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const { perTile, width, height } = meta.cells;
+        this._cells = { perTile, width, height, x0: xmin * perTile, y0: ymin * perTile, max: bytes(meta.cells.max), min: bytes(meta.cells.min) };
+      }
       this._meta = meta;
       this._repaint();
     } catch (err) {
@@ -198,15 +225,29 @@ export class ShadowLayer {
     }
   }
 
+  _smallScreen() {
+    const { clientWidth: w, clientHeight: h } = this._map.getCanvas();
+    return w * h < 1.6e6;           // phones and tablets, in CSS pixels
+  }
+
   _startWorkers() {
     if (this._workers) return;
     const url = new URL('./shadow-worker.js', import.meta.url);
-    this._workers = Array.from({ length: this.options.workers }, () => {
+    this._workers = Array.from({ length: this._smallScreen() ? 1 : 2 }, () => {
       const w = new Worker(url);
       w.onmessage = (e) => this._onTile(e.data);
       w.onerror = (e) => console.error('ShadowLayer worker:', e.message);
       return w;
     });
+  }
+
+  _stopWorkers() {
+    clearTimeout(this._idleTimer);
+    for (const w of this._workers || []) w.terminate();
+    this._workers = null;
+    this._jobs.clear();
+    this._queue = [];
+    this._inFlight = 0;
   }
 
   _onTile(msg) {
@@ -215,34 +256,35 @@ export class ShadowLayer {
     this._jobs.delete(msg.id);
     this._inFlight--;
     const tile = this._tiles.get(job.key);
-    if (tile) {
-      if (msg.ok) {
-        tile.status = 'ready';
-        tile.data = msg;
-        tile.bytes = msg.v.byteLength + msg.g.byteLength + msg.c.byteLength;
-        this._bytes += tile.bytes;
-        this._extents.set(job.key.slice(2), msg.extent);
-        this.stats.tilesLoaded++;
-      } else {
-        tile.tries++;
-        this.stats.tilesFailed++;
-        tile.status = 'failed';
-        tile.retryAt = msg.missing || tile.tries > 4 ? Infinity : performance.now() + 1000 * 2 ** tile.tries;
-        if (tile.retryAt < Infinity) {
-          clearTimeout(this._retryTimer);
-          this._retryTimer = setTimeout(() => this._repaint(), 1000 * 2 ** tile.tries + 50);
-        } else console.warn(`ShadowLayer: tile ${job.key} not available: ${msg.error}`);
-      }
+    if (msg.ok) {
+      tile.status = 'ready';
+      tile.buffer = msg.buffer;
+      this._extents.set(job.key, msg.extent);
+      this.stats.tilesLoaded++;
+    } else {
+      this._recycle(msg.buffer);
+      tile.tries++;
+      this.stats.tilesFailed++;
+      tile.status = 'failed';
+      tile.retryAt = msg.missing || tile.tries > 4 ? Infinity : performance.now() + 1000 * 2 ** tile.tries;
+      if (tile.retryAt < Infinity) {
+        clearTimeout(this._retryTimer);
+        this._retryTimer = setTimeout(() => this._repaint(), 1000 * 2 ** tile.tries + 50);
+      } else console.warn(`ShadowLayer: tile ${job.key} not available: ${msg.error}`);
     }
     this._pump();
     this._repaint();
   }
 
-  /** Returns the decoded tile or null; remembers in this._queue that it is needed. */
+  _recycle(buffer) {
+    if (buffer && this._free.length < 4) this._free.push(buffer);
+  }
+
+  /** Returns the entry of a tile that is not in the atlas; puts it into this._queue if it must load. */
   _want(lod, x, y) {
     const key = `${lod}/${x}/${y}`;
     let tile = this._tiles.get(key);
-    if (!tile) this._tiles.set(key, tile = { status: 'new', data: null, bytes: 0, tries: 0, retryAt: 0 });
+    if (!tile) this._tiles.set(key, tile = { status: 'new', buffer: null, tries: 0, retryAt: 0 });
     tile.used = this._frame;
     if (tile.status === 'new' || (tile.status === 'failed' && tile.retryAt < performance.now())) {
       this._queue.push({ key, lod, x, y, tile });
@@ -251,63 +293,48 @@ export class ShadowLayer {
   }
 
   _pump() {
-    while (this._workers && this._inFlight < 3 * this._workers.length && this._queue.length) {
+    if (this._queue.length) this._startWorkers();
+    while (this._workers && this._inFlight < 5 && this._queue.length) {
       const { key, lod, x, y, tile } = this._queue.shift();
       if (tile.status === 'loading' || tile.status === 'ready' || this._tiles.get(key) !== tile) continue;
       tile.status = 'loading';
       this._inFlight++;
       const id = ++this._jobId;
       this._jobs.set(id, { key });
-      this._workers[id % this._workers.length].postMessage({ id, lod, url: `${this._base}${Z}/${x}/${y}.png` });
+      const buffer = this._free.pop();
+      this._workers[id % this._workers.length].postMessage(
+        { id, url: `${this._base}${Z - lod}/${x}/${y}.png`, buffer }, buffer ? [buffer] : [],
+      );
     }
+    // An idle worker keeps its heap: end it, a new one starts within milliseconds.
+    clearTimeout(this._idleTimer);
+    if (this._workers && !this._inFlight && !this._queue.length) this._idleTimer = setTimeout(() => this._stopWorkers(), 5000);
   }
 
+  /** Forgets decoded tiles that are in the atlas or no longer wanted, the longest unused first. */
   _evict() {
-    if (this._tiles.size < 600 && this._bytes <= this.options.cacheBytes) return;
-    const old = [...this._tiles].filter(([, t]) => t.used < this._frame && t.status !== 'loading' && t.retryAt !== Infinity)
+    const keep = this.options.cacheTiles ?? (this._smallScreen() ? 2 : 16);
+    if (this._tiles.size <= keep) return;
+    const old = [...this._tiles].filter(([, t]) => t.used < this._frame && (t.status === 'ready' || t.status === 'new'))
       .sort((a, b) => a[1].used - b[1].used);
+    let ready = old.filter(([, t]) => t.buffer).length;
     for (const [key, t] of old) {
-      if (this._bytes <= this.options.cacheBytes * 0.9 && this._tiles.size < 500) break;
+      if (t.buffer && ready-- <= keep) continue;
       this._tiles.delete(key);
-      this._bytes -= t.bytes;
+      this._recycle(t.buffer);
     }
   }
 
   // ---- WebGL objects ---------------------------------------------------------------
 
   _createGl(gl) {
-    this._releaseGl();
     if (!gl.texStorage2D) {
-      console.warn('ShadowLayer needs WebGL2, no shadows');
+      if (!this._warned) console.warn('ShadowLayer needs WebGL2, no shadows');
+      this._warned = true;
       return;
     }
-    const size = Math.min(this.options.atlasSize, gl.getParameter(gl.MAX_TEXTURE_SIZE));
-    const texture = (format, w, filter) => {
-      const t = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, t);
-      gl.texStorage2D(gl.TEXTURE_2D, 1, format, w, w);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-      return t;
-    };
-    const target = (sub) => {
-      const tex = texture(gl.RG8, size / sub, gl.LINEAR);
-      const fbo = gl.createFramebuffer();
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-      return { sub, tex, fbo, size: size / sub, lod: -1, blocks: new Map() };
-    };
-    gl.activeTexture(gl.TEXTURE0);
     const s = this._gl = {
       gl,
-      size,
-      height: texture(gl.R16UI, size, gl.NEAREST),      // packed height, as in the tiles
-      above: texture(gl.R8UI, size, gl.NEAREST),        // height above ground * 2
-      coarse: texture(gl.RG16UI, size / CELL, gl.NEAREST),
-      fine: target(1),
-      draft: target(2),
       walk: program(gl, WALK_VS, WALK_FS),
       draw: program(gl, DRAW_VS, DRAW_FS),
       dusk: program(gl, DUSK_VS, DUSK_FS),
@@ -315,11 +342,8 @@ export class ShadowLayer {
       drawVao: gl.createVertexArray(),
       empty: gl.createVertexArray(),
       buffer: gl.createBuffer(),
-      instances: new Float32Array(8 * 4096),
-      lod: -1,
-      slots: new Map(),             // "sx/sy" -> "x/y" of the tile in the atlas
-      hold: null,                   // old target that stays visible while a new lod loads
-      shown: null,
+      instances: new Float32Array(8 * 256),   // 16 x 16 blocks fill the largest target
+      dims: null,
     };
     gl.bindVertexArray(s.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, s.buffer);
@@ -335,22 +359,80 @@ export class ShadowLayer {
     }
     gl.bindVertexArray(null);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
+
+  /** Textures for this size of the map: atlas nx * ny tiles, shadow target bx * by blocks. */
+  _allocate(gl, tileMeters) {
+    const s = this._gl;
+    const { clientWidth, clientHeight } = this._map.getCanvas();
+    const vx = clientWidth * DENSITY / S, vy = clientHeight * DENSITY / S;   // screen in tiles
+    const m = this.options.maxDistance / tileMeters;                         // longest shadow
+    const d = {
+      // A low sun stands near east or west, so the margin to the south can be smaller.
+      nx: clamp(Math.ceil(vx + m) + 1, 3, 8), ny: clamp(Math.ceil(vy + 0.75 * m) + 1, 3, 8),
+    };
+    d.bx = Math.min(Math.ceil(vx * 2) + 1, 2 * d.nx - 1);
+    d.by = Math.min(Math.ceil(vy * 2) + 1, 2 * d.ny - 1);
+    const h = s.dims;
+    if (h && d.nx <= h.nx && d.ny <= h.ny && d.bx <= h.bx && d.by <= h.by && d.nx * d.ny > 0.6 * h.nx * h.ny) return;
+    this._releaseTextures();
+    const texture = (format, w, hh, filter) => {
+      const t = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, format, w, hh);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+      return t;
+    };
+    const target = (sub) => {
+      const w = d.bx * BLOCK / sub, hh = d.by * BLOCK / sub;
+      const tex = texture(gl.RG8, w, hh, gl.LINEAR);
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      return { sub, tex, fbo, w, h: hh, lod: -1, blocks: new Map() };
+    };
+    gl.activeTexture(gl.TEXTURE0);
+    Object.assign(s, {
+      dims: d,
+      height: texture(gl.R16UI, d.nx * S, d.ny * S, gl.NEAREST),               // packed height, as in the tiles
+      ground: texture(gl.R16UI, d.nx * S / 4, d.ny * S / 4, gl.NEAREST),       // terrain below roofs and trees
+      coarse: texture(gl.RG16UI, d.nx * S / CELL, d.ny * S / CELL, gl.NEAREST),
+      fine: target(1),
+      draft: target(2),
+      lod: -1,
+      slots: new Map(),             // "sx/sy" -> "x/y" of the tile in the atlas
+      hold: null,                   // old target that stays visible while a new lod loads
+      shown: null,
+      released: null,
+    });
+    this.stats.gpuMB = +((d.nx * d.ny * TILE_BYTES + d.bx * d.by * BLOCK * BLOCK * 2.5) / 1e6).toFixed(1);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
+  _releaseTextures() {
+    const s = this._gl;
+    if (!s || !s.dims) return;
+    const { gl } = s;
+    for (const t of [s.height, s.ground, s.coarse, s.fine.tex, s.draft.tex]) gl.deleteTexture(t);
+    for (const t of [s.fine, s.draft]) gl.deleteFramebuffer(t.fbo);
+    s.dims = s.shown = s.hold = null;
+  }
+
   _releaseGl() {
     const s = this._gl;
+    if (s && !s.gl.isContextLost()) {
+      const { gl } = s;
+      this._releaseTextures();
+      for (const p of [s.walk, s.draw, s.dusk]) gl.deleteProgram(p.program);
+      for (const v of [s.vao, s.drawVao, s.empty]) gl.deleteVertexArray(v);
+      gl.deleteBuffer(s.buffer);
+    }
     this._gl = null;
-    if (!s || s.gl.isContextLost()) return;
-    const { gl } = s;
-    for (const t of [s.height, s.above, s.coarse, s.fine.tex, s.draft.tex]) gl.deleteTexture(t);
-    for (const t of [s.fine, s.draft]) gl.deleteFramebuffer(t.fbo);
-    for (const p of [s.walk, s.draw, s.dusk]) gl.deleteProgram(p.program);
-    gl.deleteVertexArray(s.vao);
-    gl.deleteVertexArray(s.drawVao);
-    gl.deleteVertexArray(s.empty);
-    gl.deleteBuffer(s.buffer);
+    this.stats.gpuMB = 0;
   }
 
   // ---- view ------------------------------------------------------------------------
@@ -393,37 +475,40 @@ export class ShadowLayer {
   // ---- pass 1: load, upload, walk --------------------------------------------------
 
   _prerender(gl) {
-    const s = this._gl;
     this._frame++;
     this.stats.blocks = 0;
     this.stats.uploads = 0;
-    if (!s || !this._meta) return;
-    if (s.draw.pending || s.walk.pending || s.dusk.pending) for (const p of [s.walk, s.draw, s.dusk]) finish(gl, p);
-    if (!this._layerAlpha(this._map.getZoom())) return;
+    if (!this._visible || document.hidden) return;
+    const zoom = this._map.getZoom();
+    const alpha = this._layerAlpha(zoom);
+    if (!alpha && this._elevation >= 2) return;
+    if (!this._gl) this._createGl(gl);
+    const s = this._gl;
+    if (!s || !alpha || !this._meta) return;
 
     const now = performance.now();
     const view = this._view();
-    const tileMeters = EARTH * Math.cos(view.lat * RAD) / TILES;
-    const { reach } = this._reach();
+    const fineMeters = EARTH * Math.cos(view.lat * RAD) / TILES;
+    this._allocate(gl, fineMeters);
+    const { nx, ny, bx, by } = s.dims;
+    const lod = this._chooseLod(view, now);
+    const scale = 2 ** -lod;                      // z16 tiles -> tiles of this lod
+    const tileMeters = fineMeters / scale;
+    const poly = view.poly.map(([x, y]) => [x * scale, y * scale]);
+    const center = view.center.map((c) => c * scale);
 
-    this._chooseLod(view, tileMeters, now);
-    const lod = s.lod;
-    const N = s.size / (TILE_PX >> lod);          // tiles across the atlas
-
-    // Tiles that are visible, plus the margin towards the sun.
+    // Visible blocks, then the tiles below them plus the margin towards the sun.
     const sx = Math.sin(this._azimuth * RAD), sy = -Math.cos(this._azimuth * RAD);
-    const m = reach / tileMeters;
-    const pad = 4 / (TILE_PX >> lod);
-    const box = bounds(view.poly, pad);
-    const win = {
-      x0: Math.floor(box[0] + Math.min(0, sx * m)), y0: Math.floor(box[1] + Math.min(0, sy * m)),
-      x1: Math.floor(box[2] + Math.max(0, sx * m)), y1: Math.floor(box[3] + Math.max(0, sy * m)),
-    };
-    [win.x0, win.x1] = fit(win.x0, win.x1, view.center[0], N);
-    [win.y0, win.y1] = fit(win.y0, win.y1, view.center[1], N);
-    this._window = win;
+    const reach = this._reach().reach / tileMeters;
+    const box = bounds(poly, 4 / S);
+    const [vx0, vx1] = fit(Math.floor(box[0] * 2), Math.floor(box[2] * 2), center[0] * 2, bx);
+    const [vy0, vy1] = fit(Math.floor(box[1] * 2), Math.floor(box[3] * 2), center[1] * 2, by);
+    const vis = { x0: vx0 >> 1, x1: vx1 >> 1, y0: vy0 >> 1, y1: vy1 >> 1 };
+    const win = {};
+    [win.x0, win.x1] = extend(vis.x0, vis.x1, sx * reach, box[0], box[2], nx);
+    [win.y0, win.y1] = extend(vis.y0, vis.y1, sy * reach, box[1], box[3], ny);
 
-    const ready = this._syncAtlas(gl, win, view, lod, N, reach / tileMeters, sx, sy);
+    const ready = this._syncAtlas(gl, { win, vis, box, center, lod, reach, sx, sy, tileMeters });
     this.stats.ready = ready;
     this.stats.lod = lod;
 
@@ -435,14 +520,23 @@ export class ShadowLayer {
     if (s.hold) {
       s.shown = s.hold;
     } else {
-      const visible = this._visibleBlocks(view, win, lod, N);
-      const texels = visible.length * (this._blockTiles(lod) * (TILE_PX >> lod)) ** 2;
+      const visible = [];
+      const pad = 3 / S;
+      for (let y = vy0; y <= vy1; y++) {
+        for (let x = vx0; x <= vx1; x++) {
+          const tx = x >> 1, ty = y >> 1;
+          if (s.slots.get(`${mod(tx, nx)}/${mod(ty, ny)}`) !== `${tx}/${ty}`) continue;
+          if (!overlaps(poly, x / 2 - pad, y / 2 - pad, (x + 1) / 2 + pad, (y + 1) / 2 + pad)) continue;
+          visible.push({ x, y, key: `${x}/${y}`, slot: mod(y, by) * bx + mod(x, bx) });
+        }
+      }
+      const texels = visible.length * BLOCK * BLOCK;
       const dragging = now - this._lastSun < this.options.refineDelay;
       const stale = visible.some((b) => { const e = s.fine.blocks.get(b.slot); return !e || e.key !== b.key || e.sun !== this._sunVersion; });
       const draft = s.released === s.fine || (dragging && stale && texels > this.options.dragTexels);
       const target = draft ? s.draft : s.fine;
       s.released = null;
-      this._walk(gl, target, visible, lod, N, win, tileMeters, sx, sy);
+      this._walk(gl, target, visible, lod, win, tileMeters, sx, sy);
       s.shown = target;
       this.stats.draft = draft;
       if (draft) {
@@ -453,17 +547,18 @@ export class ShadowLayer {
     this._evict();
   }
 
-  _chooseLod(view, tileMeters, now) {
+  _chooseLod(view, now) {
     const s = this._gl;
+    const max = this._levels.length - 1;
     const f = Z - view.zoom;
-    let lod = clamp(Math.round(f), 0, MAX_LOD);
+    let lod = clamp(Math.round(f), 0, max);
     if (s.lod >= 0 && Math.abs(f - s.lod) < 0.6) lod = s.lod;
-    // Large screens: take the next lod if the tiles do not fit into the atlas. The margin
-    // here does not depend on the sun, so that a drag never changes the lod.
+    // Turned or pitched map: take the next lod if the visible blocks do not fit into the target.
+    // This does not depend on the sun, so that a drag never changes the lod.
     const box = bounds(view.poly, 0);
-    const span = Math.max(box[2] - box[0], box[3] - box[1]) + this.options.maxDistance / tileMeters + 1;
-    if (lod < MAX_LOD && span > s.size / (TILE_PX >> lod)) lod++;
-    if (lod === s.lod) return;
+    const k = 2 * 2 ** -lod;
+    if (lod < max && ((box[2] - box[0]) * k + 1 > s.dims.bx + 0.5 || (box[3] - box[1]) * k + 1 > s.dims.by + 0.5)) lod++;
+    if (lod === s.lod) return lod;
     if (s.shown && s.shown.blocks.size && !s.hold) {
       s.hold = s.shown;
       s.holdSince = now;
@@ -472,91 +567,79 @@ export class ShadowLayer {
     s.slots.clear();
     // Empty the coarse cells: nothing casts a shadow until its tile is there.
     s.clearCoarse = true;
+    return lod;
   }
 
   /** Requests and uploads the tiles of the window. Returns true when all are in the atlas. */
-  _syncAtlas(gl, win, view, lod, N, reachTiles, sx, sy) {
+  _syncAtlas(gl, v) {
     const s = this._gl;
-    const S = TILE_PX >> lod;
-    const box = bounds(view.poly, 0);
-    const wanted = [];
-    for (let y = win.y0; y <= win.y1; y++) {
-      for (let x = win.x0; x <= win.x1; x++) {
-        if (!this._exists.has(`${x}/${y}`)) continue;
-        const outside = Math.max(0, box[0] - x - 1, x - box[2], box[1] - y - 1, y - box[3]);
-        const d = Math.hypot(x + 0.5 - view.center[0], y + 0.5 - view.center[1]);
-        wanted.push({ x, y, order: d + (outside > 0 ? 100 : 0) });
-      }
-    }
-    wanted.sort((a, b) => a.order - b.order);
-
+    const { win, vis, center, lod } = v;
+    const { nx, ny } = s.dims;
+    const { exists } = this._levels[lod];
+    const c = S / CELL;
     gl.activeTexture(gl.TEXTURE0);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
-    const c = S / CELL;
+    const upload = (tex, format, x, y, w, h, data) => {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, format, gl.UNSIGNED_SHORT, data);
+    };
     if (s.clearCoarse) {
       s.clearCoarse = false;
-      const n = s.size / CELL;
-      gl.bindTexture(gl.TEXTURE_2D, s.coarse);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, n, n, gl.RG_INTEGER, gl.UNSIGNED_SHORT, new Uint16Array(n * n * 2));
+      upload(s.coarse, gl.RG_INTEGER, 0, 0, nx * c, ny * c, new Uint16Array(nx * ny * COARSE));
     }
+
+    const wanted = [];
+    let casters = null;
+    for (let y = win.y0; y <= win.y1; y++) {
+      for (let x = win.x0; x <= win.x1; x++) {
+        const key = `${x}/${y}`, sx = mod(x, nx), sy = mod(y, ny), slot = `${sx}/${sy}`;
+        const has = s.slots.get(slot);
+        if (has === key) continue;
+        if (has) {                  // another place: it must not cast shadows here
+          s.slots.delete(slot);
+          upload(s.coarse, gl.RG_INTEGER, sx * c, sy * c, c, c, new Uint16Array(COARSE));
+        }
+        if (!exists.has(key)) continue;
+        const visible = x >= vis.x0 && x <= vis.x1 && y >= vis.y0 && y <= vis.y1;
+        if (!visible && !(casters ||= this._casters(v))(x, y)) continue;
+        wanted.push({ x, y, key, slot, sx, sy, order: Math.hypot(x + 0.5 - center[0], y + 0.5 - center[1]) + (visible ? 0 : 100) });
+      }
+    }
+    wanted.sort((a, b) => a.order - b.order);
 
     this._queue = [];
     let ready = true;
-    let budget = s.hold ? 40e6 : 7e6;             // bytes per frame, against a visible hitch
+    let budget = s.hold ? 40 : 10;                // tiles per frame, against a visible hitch
     const placed = [];
-    for (const { x, y } of wanted) {
+    for (const { x, y, key, slot, sx, sy } of wanted) {
       const tile = this._want(lod, x, y);
-      const slot = `${mod(x, N)}/${mod(y, N)}`;
-      if (s.slots.get(slot) === `${x}/${y}`) continue;
       if (tile.status === 'failed' && tile.retryAt === Infinity) continue;
-      if (tile.status !== 'ready' || budget <= 0) {
+      if (tile.status !== 'ready' || !budget) {
         ready = false;
         if (tile.status === 'ready') this._repaint();
-        // Another tile is still in this slot: silence it.
-        if (s.slots.get(slot)) {
-          s.slots.delete(slot);
-          gl.bindTexture(gl.TEXTURE_2D, s.coarse);
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, mod(x, N) * c, mod(y, N) * c, c, c, gl.RG_INTEGER, gl.UNSIGNED_SHORT, new Uint16Array(c * c * 2));
-        }
         continue;
       }
-      const { v, g, c: cells, size } = tile.data;
-      if (size !== S) continue;
-      const px = mod(x, N), py = mod(y, N);
-      gl.bindTexture(gl.TEXTURE_2D, s.height);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, px * S, py * S, S, S, gl.RED_INTEGER, gl.UNSIGNED_SHORT, v);
-      gl.bindTexture(gl.TEXTURE_2D, s.above);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, px * S, py * S, S, S, gl.RED_INTEGER, gl.UNSIGNED_BYTE, g);
-      gl.bindTexture(gl.TEXTURE_2D, s.coarse);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, px * c, py * c, c, c, gl.RG_INTEGER, gl.UNSIGNED_SHORT, cells);
-      s.slots.set(slot, `${x}/${y}`);
-      budget -= tile.bytes;
+      upload(s.height, gl.RED_INTEGER, sx * S, sy * S, S, S, new Uint16Array(tile.buffer, 0, HEIGHT));
+      upload(s.ground, gl.RED_INTEGER, sx * S / 4, sy * S / 4, S / 4, S / 4, new Uint16Array(tile.buffer, HEIGHT * 2, GROUND));
+      upload(s.coarse, gl.RG_INTEGER, sx * c, sy * c, c, c, new Uint16Array(tile.buffer, (HEIGHT + GROUND) * 2, COARSE));
+      s.slots.set(slot, key);
+      tile.used = this._frame - 1;                // may go now
+      budget--;
       this.stats.uploads++;
       placed.push([x, y]);
     }
-    // Slots of the window without a tile of their own (no data there) must be silent too.
-    for (let y = win.y0; y <= win.y1; y++) {
-      for (let x = win.x0; x <= win.x1; x++) {
-        const slot = `${mod(x, N)}/${mod(y, N)}`;
-        const has = s.slots.get(slot);
-        if (has && has !== `${x}/${y}`) {
-          s.slots.delete(slot);
-          gl.bindTexture(gl.TEXTURE_2D, s.coarse);
-          gl.texSubImage2D(gl.TEXTURE_2D, 0, mod(x, N) * c, mod(y, N) * c, c, c, gl.RG_INTEGER, gl.UNSIGNED_SHORT, new Uint16Array(c * c * 2));
-        }
-      }
-    }
+    gl.bindTexture(gl.TEXTURE_2D, null);
     // Blocks that look through a new tile towards the sun are out of date.
     if (placed.length) {
+      const dx = v.sx * v.reach, dy = v.sy * v.reach;
       for (const t of [s.fine, s.draft]) {
         if (t.lod !== lod) continue;
-        const bt = this._blockTiles(lod);
         for (const e of t.blocks.values()) {
-          const x0 = e.x * bt + Math.min(0, sx * reachTiles), x1 = (e.x + 1) * bt + Math.max(0, sx * reachTiles);
-          const y0 = e.y * bt + Math.min(0, sy * reachTiles), y1 = (e.y + 1) * bt + Math.max(0, sy * reachTiles);
+          const x0 = e.x / 2 + Math.min(0, dx), x1 = (e.x + 1) / 2 + Math.max(0, dx);
+          const y0 = e.y / 2 + Math.min(0, dy), y1 = (e.y + 1) / 2 + Math.max(0, dy);
           if (placed.some(([x, y]) => x < x1 && x + 1 > x0 && y < y1 && y + 1 > y0)) e.sun = 0;
         }
       }
@@ -565,75 +648,90 @@ export class ShadowLayer {
     return ready;
   }
 
-  /** Shadows are computed in blocks of 256 texels (lod 2: 128). Size of a block in tiles. */
-  _blockTiles(lod) { return lod === 0 ? 0.5 : 1; }
-
-  _visibleBlocks(view, win, lod, N) {
-    const s = this._gl;
-    const bt = this._blockTiles(lod);
-    const B = N / bt;
-    const pad = 3 / (TILE_PX >> lod);
-    const box = bounds(view.poly, pad);
-    const out = [];
-    const x0 = Math.max(win.x0 / bt, Math.floor(box[0] / bt)), x1 = Math.min((win.x1 + 1) / bt - 1, Math.floor(box[2] / bt));
-    const y0 = Math.max(win.y0 / bt, Math.floor(box[1] / bt)), y1 = Math.min((win.y1 + 1) / bt - 1, Math.floor(box[3] / bt));
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
-        const tx = Math.floor(x * bt), ty = Math.floor(y * bt);
-        if (s.slots.get(`${mod(tx, N)}/${mod(ty, N)}`) !== `${tx}/${ty}`) continue;
-        if (!overlaps(view.poly, x * bt - pad, y * bt - pad, (x + 1) * bt + pad, (y + 1) * bt + pad)) continue;
-        out.push({ x, y, key: `${x}/${y}`, slot: mod(y, B) * B + mod(x, B) });
+  /**
+   * Returns a test: can tile x,y throw a shadow into the visible box? meta.json has the highest
+   * surface and the lowest ground of each 100 m cell, so most tiles between here and the
+   * longest possible shadow need no download.
+   */
+  _casters({ box, lod, sx, sy, tileMeters, reach }) {
+    const g = this._cells;
+    if (!g) return () => true;
+    const per = g.perTile << lod;                 // cells per tile of this lod
+    const rise = Math.tan(this._reach().el) * tileMeters / per;   // m per cell
+    const x0 = Math.max(0, Math.floor(box[0] * per) - g.x0), x1 = Math.min(g.width - 1, Math.floor(box[2] * per) - g.x0);
+    const y0 = Math.max(0, Math.floor(box[1] * per) - g.y0), y1 = Math.min(g.height - 1, Math.floor(box[3] * per) - g.y0);
+    let low = Infinity;
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) low = Math.min(low, g.min[y * g.width + x]);
+    return (tx, ty) => {
+      for (let j = 0; j < per; j++) {
+        for (let i = 0; i < per; i++) {
+          const cx = tx * per + i - g.x0, cy = ty * per + j - g.y0;
+          if (cx < 0 || cy < 0 || cx >= g.width || cy >= g.height) continue;
+          const top = g.max[cy * g.width + cx];
+          // Away from the sun in half cells. The square of 0.75 covers all that lies between two
+          // steps, and 1.5 cells less distance the near sides of both cells.
+          const far = Math.min((top - low) / rise, reach * per) + 1.5;
+          for (let t = 0; t <= far; t += 0.5) {
+            const px = cx + 0.5 - sx * t, py = cy + 0.5 - sy * t, drop = Math.max(0, t - 1.5) * rise;
+            for (let y = Math.max(y0, Math.floor(py - 0.75)); y <= Math.min(y1, Math.floor(py + 0.75)); y++) {
+              for (let x = Math.max(x0, Math.floor(px - 0.75)); x <= Math.min(x1, Math.floor(px + 0.75)); x++) {
+                if (top - drop > g.min[y * g.width + x]) return true;
+              }
+            }
+          }
+        }
       }
-    }
-    return out;
+      return false;
+    };
   }
 
-  _walk(gl, target, visible, lod, N, win, tileMeters, sx, sy) {
+  _walk(gl, target, visible, lod, win, tileMeters, sx, sy) {
     const s = this._gl;
+    const { nx, ny, bx, by } = s.dims;
     if (target.lod !== lod) {
       target.lod = lod;
       target.blocks.clear();
     }
-    const bt = this._blockTiles(lod);
     const data = s.instances;
     let n = 0;
     for (const b of visible) {
       const e = target.blocks.get(b.slot);
       if (e && e.key === b.key && e.sun === this._sunVersion) continue;
-      if (n * 4 >= data.length) break;
       target.blocks.set(b.slot, { key: b.key, x: b.x, y: b.y, sun: this._sunVersion });
-      data[n * 4] = b.x - win.x0 / bt;
-      data[n * 4 + 1] = b.y - win.y0 / bt;
-      data[n * 4 + 2] = mod(b.x, N / bt);
-      data[n * 4 + 3] = mod(b.y, N / bt);
+      data[n * 4] = b.x - win.x0 * 2;
+      data[n * 4 + 1] = b.y - win.y0 * 2;
+      data[n * 4 + 2] = mod(b.x, bx);
+      data[n * 4 + 3] = mod(b.y, by);
       n++;
     }
     this.stats.blocks = n;
     if (!n) return;
 
     const { el, capped, reach } = this._reach();
-    const S = TILE_PX >> lod;
     const texel = tileMeters / S;
     const viewport = gl.getParameter(gl.VIEWPORT);
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
-    gl.viewport(0, 0, target.size, target.size);
+    gl.viewport(0, 0, target.w, target.h);
     gl.disable(gl.BLEND);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.STENCIL_TEST);
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.CULL_FACE);
     gl.colorMask(true, true, true, true);
+    finish(gl, s.walk);
     const { program: p, u } = s.walk;
     gl.useProgram(p);
     bind(gl, 0, s.height, u.u_height);
-    bind(gl, 1, s.above, u.u_above);
+    bind(gl, 1, s.ground, u.u_ground);
     bind(gl, 2, s.coarse, u.u_coarse);
-    gl.uniform1f(u.u_blockPx, bt * S / target.sub);
-    gl.uniform1f(u.u_targetPx, target.size);
+    gl.uniform1f(u.u_blockPx, BLOCK / target.sub);
+    gl.uniform2f(u.u_target, target.w, target.h);
     gl.uniform1f(u.u_sub, target.sub);
-    gl.uniform2i(u.u_origin, mod(win.x0, N) * S, mod(win.y0, N) * S);
+    gl.uniform2i(u.u_origin, mod(win.x0, nx) * S, mod(win.y0, ny) * S);
     gl.uniform2f(u.u_window, (win.x1 - win.x0 + 1) * S, (win.y1 - win.y0 + 1) * S);
-    gl.uniform1i(u.u_mask, s.size - 1);
+    gl.uniform2i(u.u_atlas, nx * S, ny * S);
+    // Against the height steps of the tiles: ground, roofs.
+    gl.uniform2f(u.u_tolerance, lod ? 0.2 : 0.12, lod ? 0.5 : 0.3);
     gl.uniform2f(u.u_dir, sx, sy);
     gl.uniform1f(u.u_slope, Math.tan(el) * texel);
     gl.uniform1f(u.u_disc, SUN_DISC / Math.cos(el) ** 2 * texel);
@@ -663,7 +761,7 @@ export class ShadowLayer {
 
   _render(gl, args) {
     const s = this._gl;
-    if (!s || !this._visible) return;
+    if (!s || !this._visible) return;                 // also without memory while asleep
     const color = this.options.color.map((c) => c / 255);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -691,32 +789,32 @@ export class ShadowLayer {
     const target = s.shown;
     const lod = target.lod;
     if (lod < 0) return;
-    const bt = this._blockTiles(lod);
-    const N = s.size / (TILE_PX >> lod);
+    const { nx, ny, bx, by } = s.dims;
+    const { exists } = this._levels[lod];
     const view = this._view();
-    const box = bounds(view.poly, 0);
-    const ox = Math.floor(view.center[0]), oy = Math.floor(view.center[1]);
+    const scale = 2 ** -lod;
+    const box = bounds(view.poly, 0).map((c) => c * scale);
+    const ox = Math.floor(view.center[0] * scale), oy = Math.floor(view.center[1] * scale);
     const live = lod === s.lod && target !== s.hold;
     // 1 = no heights in the neighbour tile: the shadow fades out towards it.
     const gap = (x, y) => {
-      if (!this._exists.has(`${x}/${y}`)) return 1;
+      if (!exists.has(`${x}/${y}`)) return 1;
       if (!live || x + 1 < box[0] || x > box[2] || y + 1 < box[1] || y > box[3]) return 0;
-      return s.slots.get(`${mod(x, N)}/${mod(y, N)}`) === `${x}/${y}` ? 0 : 1;
+      return s.slots.get(`${mod(x, nx)}/${mod(y, ny)}`) === `${x}/${y}` ? 0 : 1;
     };
     const masks = new Map();
     const cache = [new Map(), new Map()];
     const limits = (axis, i) => {
       let l = cache[axis].get(i);
-      if (!l) cache[axis].set(i, l = this._limits(axis, i));
+      if (!l) cache[axis].set(i, l = this._limits(lod, axis, i));
       return l;
     };
     const data = s.instances;
     let n = 0;
     for (const b of target.blocks.values()) {
-      const x = b.x * bt, y = b.y * bt;
-      if (x + bt < box[0] || x > box[2] || y + bt < box[1] || y > box[3]) continue;
+      const x = b.x / 2, y = b.y / 2;
+      if (x + 0.5 < box[0] || x > box[2] || y + 0.5 < box[1] || y > box[3]) continue;
       if (live && b.sun !== this._sunVersion) continue;
-      if (n * 8 >= data.length) break;
       const tx = Math.floor(x), ty = Math.floor(y);
       const key = `${tx}/${ty}`;
       let mask = masks.get(key);
@@ -741,21 +839,21 @@ export class ShadowLayer {
     // to a tile near the centre first, only then go to 32 bit.
     const m = args.defaultProjectionData.fallbackMatrix || args.defaultProjectionData.mainMatrix;
     const mat = new Float32Array(16);
+    const count = TILES * scale;                    // tiles of this lod across the world
     for (let i = 0; i < 4; i++) {
-      mat[i] = m[i] / TILES;
-      mat[4 + i] = m[4 + i] / TILES;
+      mat[i] = m[i] / count;
+      mat[4 + i] = m[4 + i] / count;
       mat[8 + i] = m[8 + i];
-      mat[12 + i] = m[i] * (ox / TILES) + m[4 + i] * (oy / TILES) + m[12 + i];
+      mat[12 + i] = m[i] * (ox / count) + m[4 + i] * (oy / count) + m[12 + i];
     }
     finish(gl, s.draw);
     const { program: p, u } = s.draw;
     gl.useProgram(p);
     bind(gl, 0, target.tex, u.u_shadow);
     gl.uniformMatrix4fv(u.u_matrix, false, mat);
-    gl.uniform1f(u.u_blockTiles, bt);
-    gl.uniform3f(u.u_atlas, mod(ox, N), mod(oy, N), N);
-    gl.uniform1f(u.u_size, target.size);
-    gl.uniform1f(u.u_edge, this.options.edgeFade / (EARTH * Math.cos(view.lat * RAD) / TILES));
+    gl.uniform4f(u.u_atlas, mod(ox * 2, bx) / 2, mod(oy * 2, by) / 2, bx / 2, by / 2);
+    gl.uniform2f(u.u_size, target.w, target.h);
+    gl.uniform1f(u.u_edge, this.options.edgeFade / (EARTH * Math.cos(view.lat * RAD) / count));
     gl.uniform1f(u.u_tree, this._treeStrength);
     gl.uniform4f(u.u_color, color[0], color[1], color[2], alpha * this.options.opacity);
     gl.bindVertexArray(s.drawVao);
@@ -769,14 +867,14 @@ export class ShadowLayer {
    * Where the data ends in a row (axis 1: west, east) or column (axis 0: north, south) of
    * tiles. The raster ends inside the outermost tiles and is slightly turned against them.
    */
-  _limits(axis, i) {
-    const { xmin, xmax, ymin, ymax } = this._meta;
+  _limits(lod, axis, i) {
+    const { xmin, xmax, ymin, ymax, exists } = this._levels[lod];
     const [a, b] = axis ? [xmin, xmax] : [ymin, ymax];
     const scan = (from, step, side) => {
       for (let j = from; j >= a && j <= b; j += step) {
         const key = axis ? `${j}/${i}` : `${i}/${j}`;
-        if (!this._exists.has(key)) continue;
-        const e = this._extents.get(key);
+        if (!exists.has(key)) continue;
+        const e = this._extents.get(`${lod}/${key}`);
         if (e === undefined) return step > 0 ? j : j + 1;     // not loaded yet
         if (e) return j + e[side];
       }
@@ -807,6 +905,12 @@ function fit(a, b, c, n) {
   if (b - a + 1 <= n) return [a, b];
   a = clamp(Math.round(c - n / 2), a, b - n + 1);
   return [a, a + n - 1];
+}
+
+/** Tiles a..b that are visible (from lo to hi) plus the margin on the side of the sun, at most n. */
+function extend(a, b, margin, lo, hi, n) {
+  if (margin < 0) return [Math.max(Math.min(a, Math.floor(lo + margin)), b - n + 1), b];
+  return [a, Math.min(Math.max(b, Math.floor(hi + margin)), a + n - 1)];
 }
 
 /** Does a convex polygon touch the rectangle? (separating axes) */
@@ -868,38 +972,45 @@ function bind(gl, unit, tex, location) {
 const WALK_VS = `#version 300 es
 precision highp float;
 in vec4 a_data;
-uniform float u_blockPx, u_targetPx, u_sub;
+uniform float u_blockPx, u_sub;
+uniform vec2 u_target;
 out vec2 v_pos;                       // texels from the corner of the window
 void main() {
   vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1);
   v_pos = (a_data.xy + c) * u_blockPx * u_sub;
-  gl_Position = vec4((a_data.zw + c) * u_blockPx / u_targetPx * 2.0 - 1.0, 0.0, 1.0);
+  gl_Position = vec4((a_data.zw + c) * u_blockPx / u_target * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
 const WALK_FS = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp usampler2D;
-uniform usampler2D u_height, u_above, u_coarse;
-uniform ivec2 u_origin;
-uniform int u_mask;
-uniform vec2 u_window, u_dir;
+uniform usampler2D u_height, u_ground, u_coarse;
+uniform ivec2 u_origin, u_atlas;
+uniform vec2 u_window, u_dir, u_tolerance;
 uniform float u_slope;                // rise of the ray, m per texel
 uniform float u_disc;                 // width of the half shadow, m of height per texel of distance
 uniform float u_reach, u_fadeFrom, u_top, u_lift;
 in vec2 v_pos;
 out vec4 o_shadow;                    // r: solids, g: trees
 
+// Texel of the atlas, which wraps around, for a position in the window.
+ivec2 wrap(vec2 q) {
+  ivec2 at = ivec2(q) + u_origin;
+  return at - u_atlas * ivec2(greaterThanEqual(at, u_atlas));
+}
+
 void main() {
-  ivec2 at = (ivec2(v_pos) + u_origin) & u_mask;
+  ivec2 at = wrap(v_pos);
   uint v = texelFetch(u_height, at, 0).r;
   bool tree = v >= 32768u;
   float h = float(v & 32767u) * 0.1;
-  float above = float(texelFetch(u_above, at, 0).r) * 0.5;
+  float ground = float(texelFetch(u_ground, at >> 2, 0).r) * 0.1;
+  bool roof = !tree && h - ground > 2.0;
   // Trees: the light is tested on the ground below, the crown itself gives shade.
-  if (tree) h -= above;
-  // Small tolerance against the 0.1 m steps and the roughness of measured roofs.
-  h += u_lift + (above > 2.0 && !tree ? 0.3 : 0.12);
+  if (tree) h = min(h, ground);
+  // Small tolerance against the height steps and the roughness of measured roofs.
+  h += u_lift + (roof ? u_tolerance.y : u_tolerance.x);
 
   vec2 inv = 1.0 / vec2(abs(u_dir.x) < 1e-5 ? 1e-5 : u_dir.x, abs(u_dir.y) < 1e-5 ? 1e-5 : u_dir.y);
   vec2 ahead = step(vec2(0.0), inv);
@@ -913,14 +1024,15 @@ void main() {
     vec2 q = v_pos + u_dir * t;
     if (q.x < 0.0 || q.y < 0.0 || q.x >= u_window.x || q.y >= u_window.y) break;
     ivec2 cell = ivec2(q) >> ${Math.log2(CELL)};
-    uvec2 top = texelFetch(u_coarse, (ivec2(q) + u_origin & u_mask) >> ${Math.log2(CELL)}, 0).rg;
+    ivec2 to = wrap(q);
+    uvec2 top = texelFetch(u_coarse, to >> ${Math.log2(CELL)}, 0).rg;
     if (float(leaf > 0.99 ? top.r : top.g) * 0.1 <= low) {
       // Nothing in this cell reaches the ray: go to its far side.
       vec2 e = ((vec2(cell) + ahead) * ${CELL}.0 - v_pos) * inv;
       t = max(min(e.x, e.y), t) + 0.02;
       continue;
     }
-    uint w = texelFetch(u_height, ivec2(q) + u_origin & u_mask, 0).r;
+    uint w = texelFetch(u_height, to, 0).r;
     float cover = clamp(0.5 + (float(w & 32767u) * 0.1 - ray) / soft, 0.0, 1.0);
     cover *= 1.0 - smoothstep(u_fadeFrom, 1.0001, t / u_reach);
     if (w >= 32768u) leaf = max(leaf, cover);
@@ -939,15 +1051,14 @@ const DRAW_VS = `#version 300 es
 precision highp float;
 in vec4 a_data, a_limit;
 uniform mat4 u_matrix;
-uniform float u_blockTiles;
-uniform vec3 u_atlas;
+uniform vec4 u_atlas;                 // xy: origin in the target, zw: size of the target, in tiles
 out vec2 v_uv, v_tile;
 out vec4 v_in;
 flat out int v_mask;
 void main() {
-  vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1) * u_blockTiles;
+  vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 0.5;
   vec2 p = a_data.xy + c;
-  v_uv = (u_atlas.xy + p) / u_atlas.z;
+  v_uv = (u_atlas.xy + p) / u_atlas.zw;
   v_tile = a_data.xy - floor(a_data.xy) + c;
   v_in = vec4(p - a_limit.xy, a_limit.zw - p);
   v_mask = int(a_data.z);
@@ -958,7 +1069,8 @@ const DRAW_FS = `#version 300 es
 precision highp float;
 precision highp int;
 uniform sampler2D u_shadow;
-uniform float u_size, u_edge, u_tree;
+uniform vec2 u_size;
+uniform float u_edge, u_tree;
 uniform vec4 u_color;
 in vec2 v_uv, v_tile;
 in vec4 v_in;

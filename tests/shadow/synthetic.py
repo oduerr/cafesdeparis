@@ -5,10 +5,14 @@ All positions in global pixels of the z16/512 grid, relative to ORIGIN (corner o
 import json
 import math
 
-import numpy as np
-from PIL import Image
+import sys
 
-from common import OUT
+import numpy as np
+
+from common import OUT, ROOT
+
+sys.path.insert(0, str(ROOT))
+from pipeline import tiles  # noqa: E402
 
 TX, TY = 33199, 22541          # 2.37 E, 48.86 N
 N = 5                          # tiles per side
@@ -29,7 +33,7 @@ def build():
     x0, y0, x1, y1, grade = SLOPE
     ground[y0:y1, x0:x1] += (x1 - x[x0:x1]) * TEXEL * grade
     above = np.zeros((n, n))
-    above[[0, -1]] = above[:, [0, -1]] = 0.5     # marks where the data ends, see extent() in the worker
+    above[[0, -1]] = above[:, [0, -1]] = 2.5     # marks where the data ends, see extent() in the worker
     veg = np.zeros((n, n), bool)
     for bx0, by0, bx1, by1, h in (BOX, SLOPE_BOX):
         above[by0:by1, bx0:bx1] = h
@@ -41,22 +45,19 @@ def build():
 
 
 def write(folder=OUT / "tiles", skip=()):
+    """All levels, with the functions of the pipeline."""
     ground, above, veg = build()
-    v = np.round((ground + above) * 10).astype(int) | (veg.astype(int) << 15)
-    rgb = np.dstack([v >> 8, v & 255, np.round(above * 2)]).astype(np.uint8)
-    names = []
-    for j in range(N):
-        for i in range(N):
-            if (i, j) in skip:
-                continue
-            p = folder / "16" / str(TX + i) / f"{TY + j}.png"
-            p.parent.mkdir(parents=True, exist_ok=True)
-            Image.fromarray(rgb[j * S:(j + 1) * S, i * S:(i + 1) * S]).save(p)
-            names.append(f"{TX + i}/{TY + j}")
-    surface = ground + above
-    (folder / "meta.json").write_text(json.dumps({
-        "z": 16, "size": 512, "xmin": TX, "xmax": TX + N - 1, "ymin": TY, "ymax": TY + N - 1,
-        "tiles": names, "minHeight": float(surface.min()), "maxHeight": float(surface.max())}))
+
+    def get(x, y):
+        i, j = x - TX, y - TY
+        if not (0 <= i < N and 0 <= j < N) or (i, j) in skip:
+            return None
+        k = np.s_[j * S:(j + 1) * S, i * S:(i + 1) * S]
+        return (ground + above)[k], ground[k], veg[k]
+
+    parents = {((TX + i) >> 2, (TY + j) >> 2) for i in range(N) for j in range(N)}
+    (folder / "meta.json").parent.mkdir(parents=True, exist_ok=True)
+    (folder / "meta.json").write_text(json.dumps(tiles.describe([tiles.pyramid(*p, get, folder) for p in sorted(parents)])))
     return ground, above, veg
 
 

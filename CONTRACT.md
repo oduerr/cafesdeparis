@@ -35,10 +35,12 @@ on open ground (outside footprints, not on the carriageway unless the terrace is
 
 ## docs/data/venues.json (venue agent)
 ```
-{ "generated": "ISO date", "areas": [{"id":"75111","name":"11e","bbox":[w,s,e,n]}],
+{ "generated": "ISO date", "areas": [{"id":"75111","name":"11e","bbox":[w,s,e,n],"ring":[[lon,lat],…]}],
   "venues": [ {
     "id": "stable string",
-    "name": "Le Gallière", "kind": "cafe|bar|pub|restaurant|other|square",
+    "name": "Le Gallière", "kind": "cafe|bar|pub|restaurant|other|square|park",
+    "also": ["cafe"] | null,         // kinds that a filter should show it under as well (café-brasseries)
+    "unsure": true | null,           // probably closed: the company closed after the last edit in OSM
     "lat": 0, "lon": 0,              // centre of the terrace, 6 decimals
     "addr": "16 rue Freycinet", "arr": 11,
     "terraces": [{"type":"open|closed|summer|counter|parking", "len":6.2, "wid":1.7, "season":[4,10] | null}],
@@ -48,7 +50,10 @@ on open ground (outside footprints, not on the carriageway unless the terrace is
     "src": "city|osm|both"
   } ] }
 ```
-Fields that are null may be left out.
+Fields that are null may be left out. Squares and parks have no `addr`, no `facing` and an empty `terraces`.
+`park`: public park with at least 1000 m² of ground without trees, buildings, water and sports grounds; the 5 points stand on such ground.
+Ids stay the same when a kind is corrected, so the first letter of an id says nothing about the kind.
+Corrections by hand: `pipeline/overrides.json`, with a reason for each.
 
 ## docs/data/horizon.bin + horizon.json (elevation agent; `python -m pipeline.horizon`)
 `horizon.json`: `{"az0":48,"azStep":2,"nAz":133,"nPoints":5,"quant":0.25,"layers":["solid","all"],"n":<venues>,"ids":"<hash>"}`
@@ -56,11 +61,19 @@ Fields that are null may be left out.
 `horizon.bin`: Uint8, order `[venue][point][layer][az]`. Value × 0.25 = obstruction elevation angle in degrees
 (255 = 63.75° or more, treat as always blocked). `solid` = buildings and terrain, `all` = also trees.
 
-## docs/tiles (elevation agent)
-`docs/tiles/16/{x}/{y}.png`: Web-Mercator XYZ, 512×512 px per z16 tile (≈0.79 m/px), RGB, lossless.
+## docs/tiles (`python -m pipeline.tiles`)
+`docs/tiles/{z}/{x}/{y}.png`: Web-Mercator XYZ, 512×512 px, RGB, 8 bit, not interlaced. Three levels: z16 (≈0.79 m/px),
+z15 (1.57) and z14 (3.14). A pixel of z15 and z14 is one of the four pixels below it, the second highest.
 - `v = R*256 + G`; bit 15 of v = vegetation; `(v & 0x7fff) / 10` = surface height in m NGF.
-- `B / 2` = surface height above the ground in m (clamped to 127.5). Ground height = surface − B/2.
-- `docs/tiles/meta.json`: `{"z":16,"size":512,"xmin":,"xmax":,"ymin":,"ymax":,"tiles":["x/y",…],"minHeight":,"maxHeight":}`
+  Rounded to: ground 0.1 m, roofs 0.2, crowns 0.5 (z16); ground 0.2, roofs 0.5, crowns 1 (z15, z14).
+- `B / 2` = surface height above the ground in m (at most 127.5). At crowns: ground height = surface − B/2.
+  At roofs (2 m or more above ground) only a rough value in steps of 4 m, never below 4 m.
+- Pixels outside the raster: bare ground, B = 0. The layer finds the end of the data from B.
+- `docs/tiles/meta.json`: `{"z":16,"size":512,"xmin":,"xmax":,"ymin":,"ymax":,"tiles":["x/y",…],"minHeight":,"maxHeight":,
+  "levels":{"16":{xmin,xmax,ymin,ymax,tiles},"15":…,"14":…},
+  "cells":{"perTile":4,"width":,"height":,"max":"base64","min":"base64"}}`. The first keys describe z16.
+  `cells`: one byte per ≈100 m cell, row by row from (xmin, ymin): highest surface and lowest ground in m NGF, rounded
+  outwards. The layer uses them to skip tiles that cannot throw a shadow into the view.
 
 ## JS modules (docs/js)
 - `sun.js` (app agent): `sunPosition(date, lat, lon) → {azimuth, elevation}` in degrees, elevation with refraction;
