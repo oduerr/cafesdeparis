@@ -493,7 +493,7 @@ def view3d(b):
     ok("3D: button visible without scrolling, 44 px", bb["height"] >= 44 and bb["width"] >= 44 and bb["y"] + bb["height"] < dock["y"], bb)
     name, before, hist = p.inner_text("#dname"), p.inner_text("#verdict"), p.evaluate("history.length")
     p.click("#open3d"); p.wait_for_function("window.__app.view && window.__app.view.scene")
-    ok("3D: loaded after the tap", [x for x in loaded() if x != "scene3d-worker.js"] == ["chair.js", "points.json", "scene3d.js", "view3d.js"], loaded())
+    ok("3D: loaded after the tap", [x for x in loaded() if x not in ("scene3d-worker.js", "scene3d-sun.js")] == ["chair.js", "points.json", "scene3d.js", "view3d.js"], loaded())
     ok("3D: name, state, address", p.inner_text("#v3name") == name and p.inner_text("#v3state") == before and "3d=1" in p.url, (p.inner_text("#v3state"), p.url.split("#")[1]))
     ok("3D: focus moves into the view", p.evaluate("document.activeElement.id") == "v3name")
     ok("3D: one more entry in the history", p.evaluate("history.length") == hist + 1)
@@ -576,6 +576,10 @@ def view3d_errors(b):
     c.evaluate("addEventListener('pagehide', () => sessionStorage.setItem('scene3d', '1'))")  # as after a crash: the mark is left
     c.reload(); c.wait_for_selector("#v3mode", timeout=15000); c.wait_for_timeout(900)
     ok("3D: after a crash the chair opens, with a message", c.evaluate("window.__app.view.mode") == "chair" and "Vom Stuhl" not in c.inner_text("#toast") and "Stuhl" in c.inner_text("#toast"), c.inner_text("#toast"))
+    c.evaluate("window.__app.view.setMode('top')"); c.wait_for_function("window.__app.view.scene", timeout=15000)
+    if not STUB:
+        c.evaluate("window.__app.view.scene._fail('too slow')"); c.wait_for_timeout(500)
+        ok("3D: far too slow: the view changes to the chair, with a message", c.evaluate("window.__app.view.mode") == "chair" and c.is_visible("#v3mode") and "Stuhl" in c.inner_text("#toast") and "3d=chair" in c.url, (c.inner_text("#toast"), c.url[-20:]))
     c.keyboard.press("Escape"); c.wait_for_timeout(300)
     ok("3D: no mark after closing", c.evaluate("sessionStorage.getItem('scene3d')") is None)
     p = page(b, hash_=day, prep=sunny)

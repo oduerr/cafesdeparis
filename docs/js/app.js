@@ -717,7 +717,11 @@ async function openView({ push = true, mode = S.mode } = {}) {
   view = new m.View3D(el, {
     model: M, base: document.baseURI, mode, onTime: setTime, onClose: closeView,
     onMode: (x) => { S.v3 = S.mode = x; saveHash(); },
-    onFail: () => { S.mode = 'chair'; closeView(); toast(t('failTop'), 6500); }, // the chair needs no WebGL
+    onFail: (e) => {
+      S.mode = 'chair';
+      if (/too slow/.test(e?.message ?? e)) { view.setMode('chair'); toast(t('heavy3d'), 7000); return; } // the view stays open
+      closeView(); toast(t('failTop'), 6500); // the chair needs no WebGL
+    },
   });
   covered();
   if (push) pushView();

@@ -116,14 +116,18 @@ export class ShadowLayer {
   }
 
   setVisible(visible) {
-    this._visible = !!visible;
+    visible = !!visible;
+    if (visible === this._visible) return this;   // the app may call this in every frame
+    this._visible = visible;
     this._sleepLater();
-    this._repaint();
+    this._repaint(true);
     return this;
   }
 
   setTreeStrength(strength) {
-    this._treeStrength = clamp(+strength || 0, 0, 1);
+    strength = clamp(+strength || 0, 0, 1);
+    if (strength === this._treeStrength) return this;
+    this._treeStrength = strength;
     this._repaint();
     return this;
   }
@@ -192,8 +196,9 @@ export class ShadowLayer {
     }
   }
 
-  _repaint() {
-    if (this._map && this._map.style) this._map.triggerRepaint();
+  /** A hidden layer does not need a new picture of the map; showing it paints with the latest values. */
+  _repaint(always = false) {
+    if ((this._visible || always) && this._map && this._map.style) this._map.triggerRepaint();
   }
 
   // ---- tiles -----------------------------------------------------------------------

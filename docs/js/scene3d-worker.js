@@ -6,20 +6,21 @@
 //     then each line is fitted to the border cells it stands for),
 //  3. the corners of the cells move onto these lines. So every wall is flat and vertical, and the
 //     roof next to it ends exactly there,
-//  4. heights are smoothed inside one part only, and eaves along their wall.
+//  4. each roof is made of flat pieces. Their outlines are cut into triangles, a wall is one quad, and the
+//     ground is a coarse grid below everything, finer where it is not flat.
 // The raw heights go back untouched: they cast the shadows and stop the rays of the sun.
 //
 // in : {tiles: [{x, y, buffer}], N, n, s, fx, fy, radius}
 //      buffer: LAYOUT of shadow-worker.js; x,y: place of the tile in the N x N window, in cells;
 //      n: inner window that becomes the model; s: metres per cell; fx,fy: the terrace in the window
-// out: {raw, base, mesh, index, chunks, rings, lines, trees, ground, stats}
+// out: {raw, base, houses, floor: {mesh, index, chunks, rings}, lines, trees, ground, air, stats}
 
 const S = 512;
 
 self.onmessage = (e) => {
   try {
     const out = build(e.data);
-    self.postMessage(out, [out.raw.buffer, out.mesh, out.index.buffer, out.lines.buffer, out.trees.buffer, out.ground.buffer]);
+    self.postMessage(out, [out.raw.buffer, out.houses.mesh, out.houses.index.buffer, out.floor.mesh, out.floor.index.buffer, out.lines.buffer, out.trees.buffer, out.ground.buffer]);
   } catch (err) {
     self.postMessage({ error: String((err && err.stack) || err) });
   }
@@ -75,8 +76,8 @@ function build({ tiles, N, n, s, fx, fy, radius }) {
   for (let y = 0; y < C; y++) for (let x = 0; x < C; x++) { px[y * C + x] = x; py[y * C + x] = y; }
   // Border edges of the cells: right(c) from corner c to c+1, down(c) from c to c+C.
   const L = (x, y) => (x < 0 || y < 0 || x >= n || y >= n ? -1 : lab[y * n + x]);
-  const wall = new Map();                          // edge id -> [u0, u1, nx, ny, windows]
-  const chains = [];
+  const wall = new Map();                          // edge id -> [u0, u1, windows]
+  const kept = new Uint8Array(C * C);              // corners that stay: ends of straight lines, and where lines meet
   const pass = (isEdge, isNode) => {
     const deg = new Uint8Array(C * C), right = new Uint8Array(C * C), down = new Uint8Array(C * C);
     for (let y = 0; y < C; y++) {
@@ -101,7 +102,7 @@ function build({ tiles, N, n, s, fx, fy, radius }) {
     const found = [];
     for (let c = 0; c < C * C; c++) if (deg[c] && (deg[c] !== 2 || isNode(c))) for (let l = walk(c); l.length > 1; l = walk(c)) found.push(l);
     for (let c = 0; c < C * C; c++) if (right[c] || down[c]) { const l = walk(c); if (l.length > 1) found.push(l); }
-    for (const l of found) { straighten(l, px, py, C, wall, s, fixed); chains.push(l); }
+    for (const l of found) straighten(l, px, py, C, wall, s, fixed, kept);
     for (const l of found) for (const c of l) fixed[c] = 1;
   };
   pass((a, b) => a >= 0 && b >= 0 && (a === 0) !== (b === 0), () => false);           // houses against the ground
@@ -109,7 +110,29 @@ function build({ tiles, N, n, s, fx, fy, radius }) {
   // Ridges and creases: borders between two planes of one roof.
   const plane = pid;
   pass((a, b, i, j) => a > 0 && a === b && plane[i] !== plane[j], (c) => fixed[c] === 1);
-  relax(px, py, fixed, C);
+
+  // ---- regions: a flat piece of roof each; 0 = ground, -1 = outside of the model --------------------
+  const rr = (radius / s + 1) ** 2, cx = fx - M, cy = fy - M;
+  const inside = new Uint8Array(n * n), F = new Int32Array(n * n).fill(-1);
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      const i = y * n + x;
+      if ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2 > rr || !raw[(y + M) * N + x + M]) continue;
+      inside[i] = 1;
+      F[i] = lab[i] ? pid[i] : 0;
+    }
+  }
+  const at4 = (x, y) => (x < 0 || y < 0 || x >= n || y >= n ? -1 : F[y * n + x]);
+  // Is there a border when one leaves the corner in this direction? 0 east, 1 south, 2 west, 3 north
+  const edge = (x, y, d) => (d === 0 ? x < n && at4(x, y - 1) !== at4(x, y) : d === 1 ? y < n && at4(x - 1, y) !== at4(x, y)
+    : d === 2 ? x > 0 && at4(x - 1, y - 1) !== at4(x - 1, y) : y > 0 && at4(x - 1, y - 1) !== at4(x, y - 1));
+  for (let y = 0; y < C; y++) {
+    for (let x = 0; x < C; x++) {
+      const q = edge(x, y, 0) + edge(x, y, 1) + edge(x, y, 2) + edge(x, y, 3);
+      if (q > 2) kept[y * C + x] = 1;
+      else if (q === 2 && (at4(x - 1, y - 1) < 0 || at4(x, y - 1) < 0 || at4(x - 1, y) < 0 || at4(x, y) < 0)) kept[y * C + x] = (x + y) % 4 ? 0 : 1;   // the rim of the model
+    }
+  }
 
   // ---- vertices: one per corner and plane; the height is the same for all planes of a part -------
   const first = new Int32Array(C * C).fill(-1), next = [], vl = [], vp = [], vz = [], vc = [];
@@ -139,130 +162,312 @@ function build({ tiles, N, n, s, fx, fy, radius }) {
     vl.push(l); vp.push(Math.max(p, 0)); vz.push(same >= 0 ? vz[same] : height(c, l)); vc.push(c); next.push(first[c]); first[c] = v;
     return v;
   };
-  const rr = (radius / s + 1) ** 2, cx = fx - M, cy = fy - M;
-  const inside = new Uint8Array(n * n);
-  for (let y = 0; y < n; y++) {
-    for (let x = 0; x < n; x++) {
-      if ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2 > rr || !raw[(y + M) * N + x + M]) continue;
-      inside[y * n + x] = 1;
-      const c = y * C + x, l = lab[y * n + x], p = pid[y * n + x];
-      vertex(c, l, p); vertex(c + 1, l, p); vertex(c + C, l, p); vertex(c + C + 1, l, p);
+  // ---- borders as straight pieces between two kept corners --------------------------------------------
+  const DX = [1, 0, -1, 0], DY = [0, 1, 0, -1], STEP = [1, C, -1, -C];
+  const seen = new Uint8Array(C * C), walls = [];                                // bits: edge to the east, to the south
+  const id = (c, d) => (d === 0 ? c * 2 : d === 1 ? c * 2 + 1 : d === 2 ? (c - 1) * 2 : (c - C) * 2 + 1);
+  const taken = (e) => seen[e >> 1] & (1 << (e & 1)), take = (e) => { seen[e >> 1] |= 1 << (e & 1); };
+  const follow = (c, d) => {
+    const from = c, e0 = id(c, d), x = c % C, y = (c / C) | 0;
+    // The cell on the left and on the right hand.
+    const l = d === 0 ? at4(x, y - 1) : d === 1 ? at4(x, y) : d === 2 ? at4(x - 1, y) : at4(x - 1, y - 1);
+    const r = d === 0 ? at4(x, y) : d === 1 ? at4(x - 1, y) : d === 2 ? at4(x - 1, y - 1) : at4(x, y - 1);
+    let e = e0;
+    for (;;) {
+      e = id(c, d); take(e);
+      c += STEP[d];
+      if (kept[c]) break;
+      const X = c % C, Y = (c / C) | 0;
+      let q = (d + 3) % 4;
+      while (q === (d + 2) % 4 || !edge(X, Y, q)) q = (q + 1) % 4;
+      d = q;
     }
+    if (l >= 0 && r >= 0) walls.push([from, c, l, r, e0, e]);
+  };
+  const start = (c) => { for (let d = 0; d < 4; d++) if (edge(c % C, (c / C) | 0, d) && !taken(id(c, d))) follow(c, d); };
+  for (let c = 0; c < C * C; c++) if (kept[c]) start(c);
+  for (let c = 0; c < C * C; c++) {                                              // a loop without a kept corner
+    const x = c % C, y = (c / C) | 0;
+    if ((edge(x, y, 0) && !taken(c * 2)) || (edge(x, y, 1) && !taken(c * 2 + 1))) { kept[c] = 1; start(c); }
   }
 
   // ---- mesh ---------------------------------------------------------------------------
   // 16 bytes: int16 x, y, z (cm; z over base), u (1/100 window) | int8 normal, uint8 kind | int16 top, bottom (cm)
-  const walls = [];
-  for (let y = 0; y < C; y++) {
-    for (let x = 0; x < C; x++) {
-      const c = y * C + x;
-      if (x < n && y > 0 && y < n && lab[(y - 1) * n + x] !== lab[y * n + x] && inside[y * n + x] && inside[(y - 1) * n + x]) walls.push([c, c + 1, L(x, y - 1), L(x, y), c * 2]);
-      if (y < n && x > 0 && x < n && lab[y * n + x - 1] !== lab[y * n + x] && inside[y * n + x] && inside[y * n + x - 1]) walls.push([c, c + C, L(x - 1, y), L(x, y), c * 2 + 1]);
-    }
-  }
-  const tops = vl.length, chim = chimneys(h, roofH, lab, inside, n);
-  const total = tops + walls.length * 4 + chim.length * 20;
-  const mesh = new ArrayBuffer(total * 16), i16 = new Int16Array(mesh), i8 = new Int8Array(mesh), u8 = new Uint8Array(mesh);
-  const index = new Uint32Array(n * n * 6 + walls.length * 6 + chim.length * 30);
-  let nv = 0, ni = 0;
   const X = (c) => (px[c] - cx) * s, Y = (c) => -(py[c] - cy) * s;       // east, north
-  const put = (x, y, z, u, nx, ny, nz, k, top, bottom) => {
-    const a = nv * 8, b = nv * 16 + 8;
-    i16[a] = Math.round(x * 100); i16[a + 1] = Math.round(y * 100); i16[a + 2] = Math.round((z - base) * 100); i16[a + 3] = Math.round(u * 100);
-    i8[b] = Math.round(nx * 127); i8[b + 1] = Math.round(ny * 127); i8[b + 2] = Math.round(nz * 127); u8[b + 3] = k;
-    i16[a + 6] = Math.round((top - base) * 100); i16[a + 7] = Math.round((bottom - base) * 100);
-    return nv++;
+  const partOf = new Int32Array(P.length);
+  for (let i = 0; i < n * n; i++) partOf[pid[i]] = lab[i];
+  const gz = (x, y) => {                                                   // ground at a corner
+    let sum = 0, k = 0;
+    for (let j = Math.max(0, y - 1); j <= Math.min(n - 1, y); j++) for (let i = Math.max(0, x - 1); i <= Math.min(n - 1, x); i++) { sum += g[j * n + i]; k++; }
+    return sum / k;
   };
-  // Tops: normals from the triangles around.
-  const nrm = new Float32Array(tops * 3);
-  const face = (a, b, c) => {
-    const ax = X(vc[a]), ay = Y(vc[a]), ux = X(vc[b]) - ax, uy = Y(vc[b]) - ay, uz = vz[b] - vz[a], wx = X(vc[c]) - ax, wy = Y(vc[c]) - ay, wz = vz[c] - vz[a];
-    const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
-    if (nz <= 0) return;
-    for (let k = 0; k < 3; k++) { const v = k ? (k > 1 ? c : b) : a; nrm[v * 3] += nx; nrm[v * 3 + 1] += ny; nrm[v * 3 + 2] += nz; }
-  };
-  for (let y = 0; y < n; y++) {
-    for (let x = 0; x < n; x++) {
-      if (!inside[y * n + x]) continue;
-      const c = y * C + x, l = lab[y * n + x], p = pid[y * n + x];
-      const a = vertex(c, l, p), b = vertex(c + 1, l, p), d = vertex(c + C, l, p), e = vertex(c + C + 1, l, p);
-      // The diagonal with the smaller step follows ridges better.
-      const other = Math.abs(vz[a] - vz[e]) < Math.abs(vz[b] - vz[d]);
-      index[ni] = a; index[ni + 1] = d; index[ni + 2] = other ? e : b; index[ni + 3] = other ? a : b; index[ni + 4] = other ? e : d; index[ni + 5] = other ? b : e;
-      face(index[ni], index[ni + 1], index[ni + 2]); face(index[ni + 3], index[ni + 4], index[ni + 5]);
-      ni += 6;
-    }
-  }
-  // A plane has one normal, so that ridges stay sharp.
-  for (let v = 0; v < tops; v++) if (vp[v]) { const p = P[vp[v]]; nrm[v * 3] = -p[0] / s; nrm[v * 3 + 1] = p[1] / s; nrm[v * 3 + 2] = 1; }
-  const green = greenery(kind, n);
-  for (let v = 0; v < tops; v++) {
-    const c = vc[v], l = vl[v], q = Math.hypot(nrm[v * 3], nrm[v * 3 + 1], nrm[v * 3 + 2]) || 1;
-    const gx = Math.min(n - 1, c % C), gy = Math.min(n - 1, (c / C) | 0);
-    put(X(c), Y(c), vz[v], l ? hash(l) : green[gy * n + gx], nrm[v * 3] / q, nrm[v * 3 + 1] / q, nrm[v * 3 + 2] / q || 1, l ? 1 : 0, vz[v], g[gy * n + gx]);
-  }
-  // Walls, and the fine outline along eaves and house corners.
-  const lines = [], corner = new Map();
-  for (const [c0, c1, a, b, id] of walls) {
-    const a0 = vertex(c0, a), a1 = vertex(c1, a), b0 = vertex(c0, b), b1 = vertex(c1, b);
-    const up = vz[a0] + vz[a1] >= vz[b0] + vz[b1];
-    const [t0_, t1_, u0_, u1_] = up ? [a0, a1, b0, b1] : [b0, b1, a0, a1];
-    const high = vz[t0_] + vz[t1_] - vz[u0_] - vz[u1_];
-    const x0 = X(c0), y0 = Y(c0), x1 = X(c1), y1 = Y(c1);
-    if (Math.hypot(x1 - x0, y1 - y0) < 0.01) continue;
-    let [ua, ub, nx, ny, windows] = wall.get(id) || [0, 0, 0, 0, 0];
-    // Outwards = towards the lower side. a lies above the edge (smaller y) or left of it.
-    const ox = id & 1 ? (up ? 1 : -1) : 0, oy = id & 1 ? 0 : (up ? -1 : 1);
-    if (nx * ox + ny * oy < 0) { nx = -nx; ny = -ny; }
-    const street = (a === 0 || b === 0) && windows && high > 9;
-    const k = street ? 2 : 3, f = a === 0 || b === 0 ? 0.4 : 0.1;
-    const zt0 = Math.max(vz[t0_], vz[u0_]), zt1 = Math.max(vz[t1_], vz[u1_]);
-    const v0 = put(x0, y0, vz[u0_] - f, ua, nx, ny, 0, k, zt0, vz[u0_]), v1 = put(x1, y1, vz[u1_] - f, ub, nx, ny, 0, k, zt1, vz[u1_]);
-    const v2 = put(x0, y0, zt0, ua, nx, ny, 0, k, zt0, vz[u0_]), v3 = put(x1, y1, zt1, ub, nx, ny, 0, k, zt1, vz[u1_]);
-    index.set([v0, v1, v2, v2, v1, v3], ni); ni += 6;
-    if (high > 3) {
-      lines.push(x0, y0, zt0 - base, x1, y1, zt1 - base);
-      for (const [c, z, zb, x, y] of [[c0, zt0, vz[u0_], x0, y0], [c1, zt1, vz[u1_], x1, y1]]) {
-        const o = corner.get(c);
-        if (!o) corner.set(c, [nx, ny]);
-        else if (o[0] * nx + o[1] * ny < 0.8) lines.push(x, y, zb - base, x, y, z - base);
+  let mesh = store(40000, base), index = [];
+  const tri = (a, b, c) => { index.push(a, b, c); };
+
+  // Ground: squares of 6.3 m that also lie below the houses, finer where it is not flat.
+  const floor = store(20000, base), under = [];
+  const B = 8, m = n / B, grain = new Int8Array(m * m);   // step of a square in cells, 0 = none
+  // Largest error of a square with w cells, only where the ground can be seen.
+  const off = (x, y, w) => {
+    const a = gz(x, y), b = gz(x + w, y), c = gz(x, y + w), d = gz(x + w, y + w);
+    let most = 0;
+    for (let j = 0; j <= w; j++) {
+      for (let i = 0; i <= w; i++) {
+        if (lab[Math.min(n - 1, y + j) * n + Math.min(n - 1, x + i)]) continue;
+        most = Math.max(most, Math.abs(((a * (w - i) + b * i) * (w - j) + (c * (w - i) + d * i) * j) / (w * w) - gz(x + i, y + j)));
       }
     }
+    return most;
+  };
+  for (let y = 0; y < m; y++) {
+    for (let x = 0; x < m; x++) {
+      const qx = clamp(cx, x * B, x * B + B) - cx, qy = clamp(cy, y * B, y * B + B) - cy;
+      if (qx * qx + qy * qy > rr || !raw[(y * B + 4 + M) * N + x * B + 4 + M]) continue;
+      grain[y * m + x] = off(x * B, y * B, B) < 0.2 ? B : Math.max(off(x * B, y * B, 4), off(x * B + 4, y * B, 4), off(x * B, y * B + 4, 4), off(x * B + 4, y * B + 4, 4)) < 0.3 ? 4 : 2;
+    }
   }
+  const spots = new Int32Array(C * C).fill(-1);
+  const spot = (x, y) => {
+    const c = y * C + x;
+    if (spots[c] < 0) spots[c] = floor.put((x - cx) * s, -(y - cy) * s, gz(x, y), 0, 0, 0, 1, 0, 0, gz(x, y));
+    return spots[c];
+  };
+  const step = (x, y, own) => Math.min(own, x >= 0 && y >= 0 && x < m && y < m && grain[y * m + x] || own);
+  for (let y = 0; y < m; y++) {
+    for (let x = 0; x < m; x++) {
+      const own = grain[y * m + x], X0 = x * B, Y0 = y * B;
+      if (!own) continue;
+      const quad = (u, v, w) => { const a = spot(u, v), b = spot(u + w, v), c = spot(u, v + w), d = spot(u + w, v + w); under.push(a, c, d, a, d, b); };
+      if (own === 2) { for (let j = 0; j < B; j += 2) for (let i = 0; i < B; i += 2) quad(X0 + i, Y0 + j, 2); continue; }
+      const side = [step(x - 1, y, own), step(x, y + 1, own), step(x + 1, y, own), step(x, y - 1, own)];
+      if (Math.min(...side) === B) { quad(X0, Y0, B); continue; }
+      // A fan around the middle that also uses the corners of finer neighbours, so that no gap opens.
+      const rim = [];
+      for (let k = 0; k < 4; k++) {
+        const [u, v, du, dv] = [[X0, Y0, 0, 1], [X0, Y0 + B, 1, 0], [X0 + B, Y0 + B, 0, -1], [X0 + B, Y0, -1, 0]][k];
+        for (let q = 0; q < B; q += side[k]) rim.push(spot(u + du * q, v + dv * q));
+      }
+      const mid = spot(X0 + B / 2, Y0 + B / 2);
+      rim.forEach((a, k) => under.push(mid, a, rim[(k + 1) % rim.length]));
+    }
+  }
+
+  // Roofs: the outline of each flat piece, cut into triangles.
+  const nv = [], comp = new Int32Array(n * n), stack = [];
+  const corner = (c, p) => {
+    const v = vertex(c, partOf[p], p);
+    if (nv[v] === undefined) {
+      const [a, b] = P[p], q = Math.hypot(a / s, b / s, 1), y = Math.min(n - 1, (c / C) | 0), x = Math.min(n - 1, c % C);
+      nv[v] = mesh.put(X(c), Y(c), vz[v], hash(p), -a / s / q, b / s / q, 1 / q, 1, vz[v], g[y * n + x]);
+    }
+    return nv[v];
+  };
+  let pieces = 0, forced = 0;
+  const done = new Uint8Array(C * C);                                          // bit d: a loop left this corner in direction d
+  for (let i = 0; i < n * n; i++) {
+    const p = F[i];
+    if (p <= 0 || comp[i]) continue;
+    const k = ++pieces, loops = [], cells = [i];
+    comp[i] = k; stack.push(i);
+    while (stack.length) {
+      const c = stack.pop();
+      for (const q of four(c, c % n, n)) if (q >= 0 && q < n * n && !comp[q] && F[q] === p) { comp[q] = k; stack.push(q); cells.push(q); }
+    }
+    const mine = (x, y) => x >= 0 && y >= 0 && x < n && y < n && comp[y * n + x] === k;
+    for (const cell of cells) {
+      // Every loop has a step to the east with the piece on its left hand: below the cell there is another piece.
+      const x0 = cell % n, y0 = (cell / n) | 0;
+      if (mine(x0, y0 + 1) || done[(y0 + 1) * C + x0] & 1) continue;
+      let x = x0, y = y0 + 1, d = 0;
+      const loop = [];
+      do {
+        const c = y * C + x;
+        done[c] |= 1 << d;
+        if (kept[c]) loop.push(c);
+        x += DX[d]; y += DY[d];
+        // Cells ahead on the left and on the right.
+        const al = d === 0 ? mine(x, y - 1) : d === 1 ? mine(x, y) : d === 2 ? mine(x - 1, y) : mine(x - 1, y - 1);
+        const ar = d === 0 ? mine(x, y) : d === 1 ? mine(x - 1, y) : d === 2 ? mine(x - 1, y - 1) : mine(x, y - 1);
+        if (!al) d = (d + 3) % 4; else if (ar) d = (d + 1) % 4;
+      } while (!(x === x0 && y === y0 + 1 && d === 0));
+      if (loop.length > 2) loops.push(loop);
+    }
+    forced += earcut(loops, px, py, (a, b, c) => tri(corner(c, p), corner(b, p), corner(a, p)));
+  }
+  const roofs = index.length / 3;
+
+  // Walls, and the fine outline along eaves and house corners.
+  const lines = [], posts = new Map();
+  for (const [c0, c1, l, r, e0, e1] of walls) {
+    const a = partOf[l] * (l > 0), b = partOf[r] * (r > 0);
+    if (a === b) continue;                                                        // a ridge
+    const x0 = X(c0), y0 = Y(c0), x1 = X(c1), y1 = Y(c1), len = Math.hypot(x1 - x0, y1 - y0);
+    if (len < 0.02) continue;
+    const za = [vz[vertex(c0, a)], vz[vertex(c1, a)]], zb = [vz[vertex(c0, b)], vz[vertex(c1, b)]];
+    const w0 = wall.get(e0) || [0, 0, 0], w1 = wall.get(e1) || [0, 0, 0], u0 = c0 === e0 >> 1 ? w0[0] : w0[1], u1 = c1 === e1 >> 1 ? w1[0] : w1[1];
+    const d0 = za[0] - zb[0], d1 = za[1] - zb[1];
+    // Towards the left hand; the wall looks to the lower side.
+    const nx = -(y1 - y0) / len, ny = (x1 - x0) / len;
+    const piece = (t0, t1) => {
+      const at = (q, t) => q[0] + (q[1] - q[0]) * t, up = at(za, t0) + at(za, t1) > at(zb, t0) + at(zb, t1), T = up ? za : zb, U = up ? zb : za, sign = up ? -1 : 1;
+      const top0 = Math.max(at(T, t0), at(U, t0)), top1 = Math.max(at(T, t1), at(U, t1)), low0 = at(U, t0), low1 = at(U, t1), high = top0 + top1 - low0 - low1;
+      if (high < 0.1) return;
+      const ground = a === 0 || b === 0, k = ground && w0[2] && high > 9 ? 2 : 3, f = ground ? 1.2 : 0.1;
+      const ax = x0 + (x1 - x0) * t0, ay = y0 + (y1 - y0) * t0, bx = x0 + (x1 - x0) * t1, by = y0 + (y1 - y0) * t1, ua = u0 + (u1 - u0) * t0, ub = u0 + (u1 - u0) * t1;
+      const N0 = nx * sign, N1 = ny * sign;
+      const v0 = mesh.put(ax, ay, low0 - f, ua, N0, N1, 0, k, top0, low0), v1 = mesh.put(bx, by, low1 - f, ub, N0, N1, 0, k, top1, low1);
+      const v2 = mesh.put(ax, ay, top0, ua, N0, N1, 0, k, top0, low0), v3 = mesh.put(bx, by, top1, ub, N0, N1, 0, k, top1, low1);
+      if ((by - ay) * N0 - (bx - ax) * N1 > 0) { tri(v0, v1, v2); tri(v2, v1, v3); } else { tri(v1, v0, v2); tri(v1, v2, v3); }
+      if (high > 3) {
+        lines.push(ax, ay, top0 - base, bx, by, top1 - base);
+        for (const [c, z, zb_, x, y] of [[c0, top0, low0, ax, ay], [c1, top1, low1, bx, by]]) {
+          const o = posts.get(c);
+          if (!o) posts.set(c, [N0, N1]);
+          else if (o[0] * N0 + o[1] * N1 < 0.8) lines.push(x, y, zb_ - base, x, y, z - base);
+        }
+      }
+    };
+    // Where the two roofs cross, the wall changes its side.
+    if (d0 * d1 < 0 && Math.min(Math.abs(d0), Math.abs(d1)) > 0.3) { const t = d0 / (d0 - d1); piece(0, t); piece(t, 1); } else piece(0, 1);
+  }
+  const fronts = index.length / 3 - roofs;
+  const chim = chimneys(h, roofH, lab, inside, n);
   for (const { x, y, z, top, a } of chim) {
     const ca = Math.cos(a), sa = Math.sin(a), X0 = (x - cx) * s, Y0 = -(y - cy) * s, bw = 1, bd = 0.32;
     const p = [[-bw, -bd], [bw, -bd], [bw, bd], [-bw, bd]].map(([u, w]) => [X0 + u * ca - w * sa, Y0 + u * sa + w * ca]);
     for (let i = 0; i < 4; i++) {
       const q = p[i], r = p[(i + 1) % 4], l = Math.hypot(r[0] - q[0], r[1] - q[1]), nx = (r[1] - q[1]) / l, ny = -(r[0] - q[0]) / l;
-      const v = put(q[0], q[1], z, 0, nx, ny, 0, 4, top, z); put(r[0], r[1], z, 0, nx, ny, 0, 4, top, z);
-      put(q[0], q[1], top, 0, nx, ny, 0, 4, top, z); put(r[0], r[1], top, 0, nx, ny, 0, 4, top, z);
-      index.set([v, v + 1, v + 2, v + 2, v + 1, v + 3], ni); ni += 6;
+      const v = mesh.put(q[0], q[1], z, 0, nx, ny, 0, 4, top, z), w = mesh.put(r[0], r[1], z, 0, nx, ny, 0, 4, top, z);
+      const v2 = mesh.put(q[0], q[1], top, 0, nx, ny, 0, 4, top, z), w2 = mesh.put(r[0], r[1], top, 0, nx, ny, 0, 4, top, z);
+      tri(v, w, v2); tri(v2, w, w2);
     }
-    const v = nv;
-    for (const q of p) put(q[0], q[1], top, 0, 0, 0, 1, 4, top, z);
-    index.set([v, v + 1, v + 2, v, v + 2, v + 3], ni); ni += 6;
+    const v = p.map((q) => mesh.put(q[0], q[1], top, 0, 0, 0, 1, 4, top, z));
+    tri(v[0], v[1], v[2]); tri(v[0], v[2], v[3]);
   }
   const trees = crowns(h, g, kind, lab, inside, n, s, cx, cy, base);
   return {
-    raw, base, ...pack(new Uint32Array(mesh, 0, nv * 4), index.subarray(0, ni), i16), lines: new Float32Array(lines), trees, ground: g,
-    stats: { ms: Math.round(performance.now() - t0), parts, vertices: nv, triangles: ni / 3, trees: trees.length / 8, chimneys: chim.length },
+    raw, base, houses: pack(mesh, index), floor: pack(floor, under), lines: new Float32Array(lines), trees, ground: g, air: air(raw, g, greenery(kind, n), N, n, s),
+    stats: {
+      ms: Math.round(performance.now() - t0), parts, pieces, forced, triangles: (index.length + under.length) / 3,
+      ground: under.length / 3, roofs, walls: fronts, chimneys: chim.length, vertices: mesh.count + floor.count, edges: lines.length / 6, trees: trees.length / 8,
+    },
   };
+}
+
+/** Room for vertices that grows. */
+function store(room, base) {
+  let i16, i8, u8;
+  const o = {
+    count: 0,
+    grow(to) {
+      const b = new ArrayBuffer(to * 16), old = o.data;
+      o.data = new Uint32Array(b); i16 = o.i16 = new Int16Array(b); i8 = new Int8Array(b); u8 = new Uint8Array(b);
+      if (old) o.data.set(old);
+    },
+    put(x, y, z, u, nx, ny, nz, kind, top, bottom) {
+      if (o.count * 4 === o.data.length) o.grow(o.count * 2);
+      const a = o.count * 8, b = o.count * 16 + 8;
+      i16[a] = Math.round(x * 100); i16[a + 1] = Math.round(y * 100); i16[a + 2] = Math.round((z - base) * 100); i16[a + 3] = Math.round(u * 100);
+      i8[b] = Math.round(nx * 127); i8[b + 1] = Math.round(ny * 127); i8[b + 2] = Math.round(nz * 127); u8[b + 3] = kind;
+      i16[a + 6] = Math.round((top - base) * 100); i16[a + 7] = Math.round((bottom - base) * 100);
+      return o.count++;
+    },
+  };
+  o.grow(room);
+  return o;
+}
+
+/** Cuts a polygon with holes into triangles by clipping ears. loops: lists of corners. Points on straight
+ *  edges are kept, because a neighbour may have a corner there. Returns how many ears had to be forced. */
+function earcut(loops, px, py, out) {
+  const xs = [], ys = [], at = [], prev = [], next = [];
+  const area = (a, b, c) => (ys[b] - ys[a]) * (xs[c] - xs[b]) - (xs[b] - xs[a]) * (ys[c] - ys[b]);   // < 0: b is convex
+  const node = (c, x, y) => { at.push(c); xs.push(x); ys.push(y); prev.push(0); next.push(0); return at.length - 1; };
+  const size = (l) => { let sum = 0; for (let i = 0, j = l.length - 1; i < l.length; j = i++) sum += (px[l[j]] - px[l[i]]) * (py[l[i]] + py[l[j]]); return sum; };
+  const ring = (l, way) => {
+    const list = way === size(l) > 0 ? l : l.slice().reverse(), from = at.length;
+    list.forEach((c) => node(c, px[c], py[c]));
+    for (let i = from; i < at.length; i++) { prev[i] = i === from ? at.length - 1 : i - 1; next[i] = i === at.length - 1 ? from : i + 1; }
+    return from;
+  };
+  if (!loops.length) return 0;
+  const sizes = loops.map((l) => Math.abs(size(l)));
+  const big = sizes.indexOf(Math.max(...sizes));
+  const outer = ring(loops[big], true);
+  const inTri = (a, b, c, p) => {
+    const x = xs[p], y = ys[p];
+    return (xs[c] - x) * (ys[a] - y) >= (xs[a] - x) * (ys[c] - y) && (xs[a] - x) * (ys[b] - y) >= (xs[b] - x) * (ys[a] - y) && (xs[b] - x) * (ys[c] - y) >= (xs[c] - x) * (ys[b] - y);
+  };
+  const locally = (a, b) => (area(prev[a], a, next[a]) < 0 ? area(a, b, next[a]) >= 0 && area(a, prev[a], b) >= 0 : area(a, b, prev[a]) < 0 || area(a, next[a], b) < 0);
+  // Holes: a cut from their leftmost corner to the outline.
+  const holes = loops.filter((_, k) => k !== big).map((l) => {
+    const from = ring(l, false);
+    let left = from;
+    for (let p = next[from]; p !== from; p = next[p]) if (xs[p] < xs[left] || (xs[p] === xs[left] && ys[p] < ys[left])) left = p;
+    return left;
+  }).sort((a, b) => xs[a] - xs[b]);
+  for (const h of holes) {
+    const hx = xs[h], hy = ys[h];
+    let q = -Infinity, m = -1, p = outer;
+    do {
+      const o = next[p];
+      if (hy <= ys[p] && hy >= ys[o] && ys[o] !== ys[p]) {
+        const x = xs[p] + (hy - ys[p]) * (xs[o] - xs[p]) / (ys[o] - ys[p]);
+        if (x <= hx && x > q) { q = x; m = xs[p] < xs[o] ? p : o; }
+      }
+      p = o;
+    } while (p !== outer);
+    if (m < 0) continue;
+    // A corner inside the triangle hole - hit - m would cross the cut: take the one with the flattest view.
+    const stop = m, mx = xs[m], my = ys[m], A = node(-1, hy < my ? hx : q, hy), B = node(-1, mx, my), D = node(-1, hy < my ? q : hx, hy);
+    let flat = Infinity;
+    p = m;
+    do {
+      if (hx >= xs[p] && xs[p] >= mx && hx !== xs[p] && inTri(A, B, D, p)) {
+        const tan = Math.abs(hy - ys[p]) / (hx - xs[p]);
+        if (locally(p, h) && (tan < flat || (tan === flat && xs[p] > xs[m]))) { m = p; flat = tan; }
+      }
+      p = next[p];
+    } while (p !== stop);
+    const a2 = node(at[m], xs[m], ys[m]), b2 = node(at[h], hx, hy), an = next[m], bp = prev[h];
+    next[m] = h; prev[h] = m; next[a2] = an; prev[an] = a2; next[b2] = a2; prev[a2] = b2; next[bp] = b2; prev[b2] = bp;
+  }
+  let ear = outer, stop = ear, forced = 0;
+  const cut = (b) => { const a = prev[b], c = next[b]; if (at[a] !== at[b] && at[b] !== at[c] && at[a] !== at[c]) out(at[a], at[b], at[c]); next[a] = c; prev[c] = a; };
+  while (next[next[ear]] !== ear && next[ear] !== ear) {
+    const a = prev[ear], c = next[ear];
+    let good = area(a, ear, c) < 0;
+    for (let p = next[c]; good && p !== a; p = next[p]) {
+      if (!(xs[p] === xs[a] && ys[p] === ys[a]) && inTri(a, ear, c, p) && area(prev[p], p, next[p]) >= 0) good = false;
+    }
+    if (good) { cut(ear); ear = next[c]; stop = ear; if (next[ear] === ear) break; continue; }
+    ear = c;
+    if (ear !== stop) continue;
+    // The lines cross each other a little: drop a corner without size, else cut the smallest convex one.
+    let best = -1, least = Infinity;
+    for (let p = ear, k = 0; k === 0 || p !== ear; p = next[p], k = 1) { const v = area(prev[p], p, next[p]), z = v <= 0 ? -v : 1e6 + v; if (z < least) { least = z; best = p; } }
+    if (least > 0.02 && least < 1e6) forced++;
+    const n = next[best];
+    cut(best); ear = n; stop = n;
+  }
+  return forced;
 }
 
 /** Triangles from the middle outwards, in chunks that 16 bit indices can address.
  *  chunks: [first vertex, first index, count]; rings[r]: indices needed for a radius of 10 (r + 1) m. */
-function pack(v, index, i16) {
+function pack({ data: v, i16, count: vertices }, index) {
   const count = index.length / 3, ring = new Uint8Array(count), rings = new Array(33).fill(0);
   for (let q = 0; q < count; q++) {
-    const a = index[q * 3] * 8;
-    ring[q] = Math.min(31, Math.hypot(i16[a], i16[a + 1]) / 1000);
+    let near = 1e9;
+    for (let k = 0; k < 3; k++) { const a = index[q * 3 + k] * 8; near = Math.min(near, Math.hypot(i16[a], i16[a + 1])); }
+    ring[q] = Math.min(31, near / 1000);
     rings[ring[q] + 1]++;
   }
   for (let q = 1; q < 33; q++) rings[q] += rings[q - 1];
   const at = rings.slice(), order = new Uint32Array(count);
   for (let q = 0; q < count; q++) order[at[ring[q]]++] = q;
-  const local = new Int32Array(v.length / 4).fill(-1), used = [], out = new Uint16Array(index.length);
-  let from = new Uint32Array(v.length / 4 + 40000), n = 0, base = 0, start = 0;
+  const local = new Int32Array(vertices).fill(-1), used = [], out = new Uint16Array(index.length);
+  let from = new Uint32Array(vertices + 1000), n = 0, base = 0, start = 0;
   const chunks = [], close = (end) => {
     chunks.push([base, start, end - start]);
     for (const k of used) local[k] = -1;
@@ -362,15 +567,20 @@ function drop(kind, n, k, min, to) {
 
 /** 5-cell median of the roof heights: takes out aerials and single wrong cells, keeps ridges. */
 function median(h, kind, n) {
-  const out = h.slice(), w = [];
+  const out = h.slice(), w = new Float32Array(9);
   for (let y = 1; y < n - 1; y++) {
     for (let x = 1; x < n - 1; x++) {
       const i = y * n + x;
       if (kind[i] !== 1) continue;
-      w.length = 0;
-      for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++) if (kind[i + j * n + k] === 1) w.push(h[i + j * n + k]);
-      w.sort((a, b) => a - b);
-      out[i] = w[w.length >> 1];
+      let m = 0;
+      for (let j = -n; j <= n; j += n) {
+        for (let q = i + j - 1; q <= i + j + 1; q++) {
+          if (kind[q] !== 1) continue;
+          let k = m++;
+          for (const v = h[q]; ; k--) { if (k && w[k - 1] > v) w[k] = w[k - 1]; else { w[k] = v; break; } }
+        }
+      }
+      out[i] = w[m >> 1];
     }
   }
   return out;
@@ -449,7 +659,15 @@ function planes(h, lab, n) {
       if (!l) continue;
       m0.fill(0);
       const m = m0;
-      for (let j = -2; j <= 2; j++) for (let k = -2; k <= 2; k++) if (lab[i + j * n + k] === l) add(m, k, j, h[i + j * n + k] - h[i]);
+      for (let j = -2; j <= 2; j++) {
+        let c = 0, sx = 0, xx = 0, sz = 0, xz = 0, zz = 0;
+        for (let k = -2, q = i + j * n - 2; k <= 2; k++, q++) {
+          if (lab[q] !== l) continue;
+          const z = h[q] - h[i];
+          c++; sx += k; xx += k * k; sz += z; xz += k * z; zz += z * z;
+        }
+        m[0] += c; m[1] += sx; m[2] += j * c; m[3] += xx; m[4] += j * sx; m[5] += sz; m[6] += xz; m[7] += j * sz; m[8] += zz; m[9] += j * j * c;
+      }
       if (m[0] < 7) continue;
       const p = solve(m);
       ga[i] = p[0]; gb[i] = p[1];
@@ -459,21 +677,20 @@ function planes(h, lab, n) {
   const order = [];
   for (let i = 0; i < n * n; i++) if (lab[i] && res[i] < 0.45) order.push(i);
   order.sort((a, b) => res[a] - res[b]);
-  const P = [null], stack = [];
+  const P = [null];
   for (const s of order) {
     if (pid[s]) continue;
     const id = P.length, l = lab[s], ox = s % n, oy = (s / n) | 0, m = sums(), list = [];
     let p = [ga[s], gb[s], h[s]], turn = 12;
-    pid[s] = id; stack.push(s);
-    while (stack.length) {
-      const c = stack.shift(), x = c % n, y = (c / n) | 0;
-      list.push(c);
+    pid[s] = id; list.push(s);
+    for (let k = 0; k < list.length; k++) {
+      const c = list[k], x = c % n, y = (c / n) | 0;
       add(m, x - ox, y - oy, h[c]);
       if (m[0] >= turn) { p = solve(m); turn *= 1.6; }
       for (const q of four(c, x, n)) {
         if (q < 0 || q >= n * n || pid[q] || lab[q] !== l) continue;
         const u = q % n - ox, v = ((q / n) | 0) - oy;
-        if (Math.abs(h[q] - p[0] * u - p[1] * v - p[2]) < 0.42 && (res[q] > 0.3 || Math.hypot(ga[q] - p[0], gb[q] - p[1]) < 0.42)) { pid[q] = id; stack.push(q); }
+        if (Math.abs(h[q] - p[0] * u - p[1] * v - p[2]) < 0.42 && (res[q] > 0.3 || Math.hypot(ga[q] - p[0], gb[q] - p[1]) < 0.42)) { pid[q] = id; list.push(q); }
       }
     }
     if (list.length < 22) { for (const c of list) pid[c] = 0; continue; }
@@ -501,23 +718,29 @@ function planes(h, lab, n) {
     } else open = rest;
   }
   // Borders between planes: each cell to the plane that fits best and that most neighbours have.
+  const ring = new Int32Array(8);
   for (let t = 0; t < 6; t++) {
-    const out = pid.slice();
+    const out = pid.slice(), hard = t < 4 ? 5 : 1.5;
     for (let y = 1; y < n - 1; y++) {
       for (let x = 1; x < n - 1; x++) {
         const i = y * n + x, a = pid[i];
         if (!a) continue;
         let best = a, most = -1e9;
-        let border = false;
-        for (let j = -n; j <= n && !border; j += n) for (let q = i + j - 1; q <= i + j + 1; q++) if (pid[q] !== a && lab[q] === lab[i]) { border = true; break; }
-        if (!border) continue;
-        const ring = [i - 1, i + 1, i - n, i + n, i - n - 1, i - n + 1, i + n - 1, i + n + 1];
-        for (const c of new Set([a, ...ring.filter((q) => lab[q] === lab[i]).map((q) => pid[q])])) {
-          let near = 0;
-          for (const q of ring) if (pid[q] === c) near++;
-          const score = near - Math.min(err(i, c), 1.2) * (t < 4 ? 5 : 1.5);
-          if (score > most) { most = score; best = c; }
+        let k = 0, border = false;
+        for (const j of AROUND) {
+          const q = i + (j >> 2) * n + (j & 3) - 1, same = lab[q] === lab[i];
+          ring[k++] = same ? pid[q] : -pid[q];              // negative: of another part
+          if (same && pid[q] !== a) border = true;
         }
+        if (!border) continue;
+        const look = (c) => {
+          let near = 0;
+          for (let q = 0; q < 8; q++) if (ring[q] === c || ring[q] === -c) near++;
+          const score = near - Math.min(err(i, c), 1.2) * hard;
+          if (score > most) { most = score; best = c; }
+        };
+        look(a);
+        for (let q = 0; q < 8; q++) if (ring[q] > 0 && ring[q] !== a && ring.indexOf(ring[q]) === q) look(ring[q]);
         out[i] = best;
       }
     }
@@ -529,6 +752,9 @@ function planes(h, lab, n) {
   }
   return { pid, P };
 }
+
+// The eight cells around one: row * 4 + column + 1, first the four direct ones.
+const AROUND = [0, 2, -3, 5, -4, -2, 4, 6];
 
 /** New parts from the planes: planes that meet are one roof, a jump between two is a wall. */
 function steps(lab, pid, z, n) {
@@ -569,7 +795,7 @@ function solve(m) {
 }
 
 /** Replaces a border by straight lines and moves its corners there. Free ends of the line stay. */
-function straighten(line, px, py, C, wall, s, fixed) {
+function straighten(line, px, py, C, wall, s, fixed, kept) {
   const m = line.length, closed = line[0] === line[m - 1];
   const x = Float32Array.from(line, (c) => (fixed[c] ? px[c] : c % C)), y = Float32Array.from(line, (c) => (fixed[c] ? py[c] : (c / C) | 0));
   let order = [...Array(m).keys()];
@@ -601,6 +827,7 @@ function straighten(line, px, py, C, wall, s, fixed) {
     if (far > 0) { keep.add(far); stack.push([a, far], [far, b]); }
   }
   const k = [...keep].sort((a, b) => a - b);
+  for (const i of k) kept[line[at(i)]] = 1;
   // Fit each line to the middle of the stairs that it replaces.
   const fit = [];
   for (let i = 0; i + 1 < k.length; i++) {
@@ -643,7 +870,7 @@ function straighten(line, px, py, C, wall, s, fixed) {
       if (j > a) {
         const p = line[at(j - 1)], d = c - p, id = Math.abs(d) === 1 ? Math.min(c, p) * 2 : Math.min(c, p) * 2 + 1;
         const forward = d > 0, u = [last * count, t * count];
-        wall.set(id, [forward ? u[0] : u[1], forward ? u[1] : u[0], -dy / q, -dx / q, windows]);
+        wall.set(id, [forward ? u[0] : u[1], forward ? u[1] : u[0], windows]);
       }
       last = t;
     }
@@ -656,18 +883,31 @@ function four(c, x, n) { FOUR[0] = x ? c - 1 : -1; FOUR[1] = x < n - 1 ? c + 1 :
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
-/** Corners inside a part follow the moved border, so that the cells there do not turn over. */
-function relax(px, py, fixed, C) {
-  for (let t = 0; t < 6; t++) {
-    for (let y = 1; y < C - 1; y++) {
-      for (let x = 1; x < C - 1; x++) {
-        const c = y * C + x;
-        if (fixed[c]) continue;
-        px[c] = (px[c - 1] + px[c + 1] + px[c - C] + px[c + C]) / 4;
-        py[c] = (py[c - 1] + py[c + 1] + py[c - C] + py[c + C]) / 4;
+/** Per 2 x 2 cells: share of the sky that the ground sees (soft corners), share of green around. 0..255 each. */
+function air(raw, g, green, N, n, s) {
+  const m = n / 2, M = (N - n) / 2, out = new Uint8Array(m * m * 2), at = [], far = [];
+  for (let a = 0; a < 16; a++) {
+    const w = (a + 0.5) * Math.PI / 8;
+    for (let t = 1.5; t < 34; t *= 1.28) { at.push(Math.round(Math.sin(w) * t) * N + Math.round(Math.cos(w) * t)); far.push(0.1 / (t * s)); }
+  }
+  const steps = at.length / 16;
+  for (let y = 0; y < m; y++) {
+    for (let x = 0; x < m; x++) {
+      const i = y * 2 * n + x * 2, c = (y * 2 + M) * N + x * 2 + M, z = (g[i] + 0.5) * 10;
+      let open = 0;
+      for (let q = 0; q < at.length;) {
+        let best = 0;
+        for (const end = q + steps; q < end; q++) {
+          const w = raw[c + at[q]], up = ((w & 32767) - z) * far[q] * (w > 32767 ? 0.35 : 1);
+          if (up > best) best = up;
+        }
+        open += 1 - best / Math.sqrt(1 + best * best);
       }
+      out[(y * m + x) * 2] = open / 16 * 255;
+      out[(y * m + x) * 2 + 1] = green[i] * 255;
     }
   }
+  return out;
 }
 
 /** Share of trees around a cell, for the green of parks. */

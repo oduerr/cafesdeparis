@@ -88,7 +88,7 @@ z15 (1.57) and z14 (3.14). A pixel of z15 and z14 is one of the four pixels belo
 ## 3D view (optional, loaded only when the user taps "3D")
 - `docs/data/points.json` (`pipeline.venues`): `{"ids": hash as in horizon.json, "points": [[[east, north] × 5], …]}`, metres (true
   directions) from the `lat`/`lon` of the venue, same order as `venues.json`.
-- `docs/js/scene3d.js`: `openScene(container, {tilesUrl, lat, lon, points, radius = 150, reducedMotion, bare, padding, label}) → Promise<Scene>`.
+- `docs/js/scene3d.js`: `openScene(container, {tilesUrl, lat, lon, points, radius = 150, reducedMotion, bare, padding, label, level, lock}) → Promise<Scene>`.
   It adds its own canvas and hour labels to `container` and reads heights from `docs/tiles/16`. `bare`: trees without leaves;
   `padding: {top, right, bottom, left}`: px that the app covers, the first picture leaves them free; `label`: aria-label of the canvas,
   which takes the keyboard focus. The promise is rejected, and `container` is empty again, if there is no WebGL2, no height data, not
@@ -97,8 +97,11 @@ z15 (1.57) and z14 (3.14). A pixel of z15 and z14 is one of the four pixels belo
   - `setPath([{az, el, min, state, label}], {bare})`: the run of the sun for the day, in steps of 5 minutes; `label` only on full
     hours ("14"); `bare` as above, for another day.
   - `setView({bearing, pitch, distance})`, `getView()`, `resize()`, `destroy()` (frees all GPU and CPU memory, also the GL context).
-  - `onError(callback)`: context lost or not enough memory; the app then closes the view with a message.
-  - Slow graphics: the scene times its frames in motion and lowers its quality in up to 3 steps, never up again (`stats.level`).
+  - `onError(callback)`: context lost or not enough memory; the app then closes the view with a message. Reason `'too slow'`: the app
+    changes to the chair.
+  - Slow graphics: the scene times its frames in motion and lowers its quality in up to 3 steps, and carefully up again (`stats.level`, 0..3).
+    `setQuality({level, lock})` or the options `level`, `lock`: fixed quality for tests. Never more than two pictures wait for the GPU.
+  - Shadows are computed on the CPU in `scene3d-sun.js` (worker): one sweep over the heights away from the sun, no shadow pass on the GPU.
 - `docs/js/chair.js`: `drawChair(canvas, {curves: {skyline, roofs, band}, path, now, theme})`: the view from the terrace chair. The skyline is the
   **median** of the five interpolated profiles (`all` layer; `solid` for "through bare branches"); 255 = always blocked. Only this
   definition agrees with the list.

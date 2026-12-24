@@ -1,6 +1,6 @@
 """Is the light in the scene the light of the list?
 1. 5 points of 40 places at 10 times: raw heights in the scene against horizon.bin.
-2. The baked shadow on the GPU against the march on the CPU, at the same points and at random ones.
+2. The shadow of the sweep (texture on the GPU) against the march on the CPU, at the same points and at random ones.
 3. Analytic: a tower on flat ground, length and direction of its shadow.
 4. The clean model against the raw heights: how far are walls and roofs from the data?"""
 import json
@@ -13,10 +13,12 @@ async ([ids, days]) => {
   const tally = { n: 0, same: 0, points: 0, lit: 0, gpu: 0, gpuSame: 0, rnd: 0, rndSame: 0, off: [] };
   const gl = () => scene.gl;
   const top = (x, y) => {                     // shadow top at a place from the fine texture
-    const t = scene.shadow[1], m = scene.model, k = t.w / 400, M = (768 - 400) / 2, b = new Uint8Array(4);
+    const t = scene.shadow[2][0], m = scene.model, k = t.size / 400, M = (768 - 400) / 2, b = new Uint8Array(4);
     const i = Math.floor((x / m.s + m.fx - M) * k), j = Math.floor((-y / m.s + m.fy - M) * k);
-    if (i < 0 || j < 0 || i >= t.w || j >= t.h) return null;
-    gl().bindFramebuffer(gl().FRAMEBUFFER, t.fbo);
+    if (i < 0 || j < 0 || i >= t.size || j >= t.size) return null;
+    const f = scene._probe ||= gl().createFramebuffer();
+    gl().bindFramebuffer(gl().FRAMEBUFFER, f);
+    gl().framebufferTexture2D(gl().FRAMEBUFFER, gl().COLOR_ATTACHMENT0, gl().TEXTURE_2D, t.tops, 0);
     gl().readPixels(i, j, 1, 1, gl().RGBA, gl().UNSIGNED_BYTE, b);
     return [(b[0] * 256 + b[1]) / 64 - 20, (b[2] * 256 + b[3]) / 64 - 20];
   };
@@ -32,7 +34,7 @@ async ([ids, days]) => {
       const code = n >= 3 ? 'sun' : !D.leaves && n + t >= 3 ? 'tree' : n >= 1 ? 'shade' : t >= 3 ? 'tree' : 'shade';
       tally.n++; if (code === s.state) tally.same++; else tally.off.push([model.venues[i].name, d, k * 5, s.state, light.join()]);
       tally.points += 5; tally.lit += Math.abs(n - (c & 7));
-      scene.sun = s; scene._bake(true);
+      scene.setSun(s); while (scene.baked.k < 2 || scene.baked.version !== scene._version) { scene._input = -1e4; await new Promise((ok) => setTimeout(ok, 4)); }
       const probe = scene.points.map((p) => [p, 'gpu']);
       for (let r = 0; r < 20; r++) { const x = rnd() * 200 - 100, y = rnd() * 200 - 100, z = scene._ground(x, y); if (scene._height(x, y)[0] < z + 0.8) probe.push([[x, y, z], 'rnd']); }
       for (const [p, kind] of probe) {
@@ -49,21 +51,13 @@ async ([ids, days]) => {
 
 TOWER = """
 async () => {
-  // Flat ground at 50 m, a tower of 30 m, 5 x 5 cells, on the place of the terrace.
-  await open3d(84, '2027-06-21', 720);
-  const m = scene.model, gl = scene.gl, raw = m.raw.fill(500), cx = Math.floor(m.fx), cy = Math.floor(m.fy);
-  for (let y = -2; y <= 2; y++) for (let x = -2; x <= 2; x++) raw[(cy + y) * 768 + cx + x] = 800;
-  m.base = 50; m.ground.fill(50); scene.top = 80;
-  gl.bindTexture(gl.TEXTURE_2D, scene.tex.height); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 768, 768, gl.RED_INTEGER, gl.UNSIGNED_SHORT, raw);
-  const co = new Uint16Array(96 * 96 * 2).fill(500);
-  for (const y of [cy - 2, cy + 2]) for (const x of [cx - 2, cx + 2]) { const k = ((y >> 3) * 96 + (x >> 3)) * 2; co[k] = co[k + 1] = 800; }
-  gl.bindTexture(gl.TEXTURE_2D, scene.tex.coarse); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 96, 96, gl.RG_INTEGER, gl.UNSIGNED_SHORT, co);
-  gl.bindTexture(gl.TEXTURE_2D, scene.tex.ground); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 400, 400, gl.RED_INTEGER, gl.UNSIGNED_SHORT, new Uint16Array(160000).fill(2500));
-  const out = [], t = scene.shadow[1], b = new Uint8Array(t.w * t.h * 4), M = 184;
+  // Flat ground at 50 m, a tower of 30 m, 5 x 5 cells, in the middle.
+  const N = 768, n = 400, M = 184, s = 0.786, raw = new Uint16Array(N * N).fill(500), cx = 384, cy = 384;
+  for (let y = -2; y <= 2; y++) for (let x = -2; x <= 2; x++) raw[(cy + y) * N + cx + x] = 800;
+  const w = new Worker('/docs/js/scene3d-sun.js'), m = { s }, t = { w: 800, h: 800 }, out = [];
+  w.postMessage({ raw, ground: new Float32Array(n * n).fill(50), N, n, base: 50, s });
   for (const [az, el] of [[90, 30], [135, 25], [180, 40], [211, 37], [270, 20], [301, 15], [60, 50]]) {
-    scene.sun = { az, el, state: 'sun' }; scene._bake(true);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo); gl.readPixels(0, 0, t.w, t.h, gl.RGBA, gl.UNSIGNED_BYTE, b);
+    const b = new Uint8Array(await new Promise((ok) => { w.onmessage = (e) => ok(e.data.tops); w.postMessage({ id: 1, k: 2, az, el }); }));
     const sx = Math.sin(az * Math.PI / 180), sy = Math.cos(az * Math.PI / 180);
     let far = 0, sumx = 0, sumy = 0;
     for (let j = 0; j < t.h; j++) for (let i = 0; i < t.w; i++) {
@@ -75,7 +69,7 @@ async () => {
     const half = 2.5 * m.s * (Math.abs(sx) + Math.abs(sy)), dir = (Math.atan2(sumx, sumy) * 180 / Math.PI + 360) % 360;
     out.push({ az, el, direction: +dir.toFixed(2), wanted: (az + 180) % 360, length: +(far - half).toFixed(2), exact: +((30 - 1.2) / Math.tan(el * Math.PI / 180)).toFixed(2) });
   }
-  scene.destroy();
+  w.terminate();
   return out;
 }"""
 
@@ -85,7 +79,7 @@ with C.page(600, 500) as p:
     ids = random.sample(range(n), 40)
     r = p.evaluate(JS, [ids, ["2027-03-21", "2027-06-21", "2027-09-05", "2027-12-24"]])
     print(f"state as in the list: {r['same']}/{r['n']} = {r['same'] / r['n']:.2%}; points lit differ {r['lit'] / r['points']:.2%}")
-    print(f"GPU = CPU at the terrace {r['gpuSame'] / r['gpu']:.2%} of {r['gpu']}, on random ground {r['rndSame'] / r['rnd']:.2%} of {r['rnd']}")
+    print(f"sweep = single ray at the terrace {r['gpuSame'] / r['gpu']:.2%} of {r['gpu']}, on random ground {r['rndSame'] / r['rnd']:.2%} of {r['rnd']}")
     for o in r["off"][:12]:
         print("  ", json.dumps(o, ensure_ascii=False))
     for o in p.evaluate(TOWER):
