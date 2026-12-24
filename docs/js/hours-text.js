@@ -18,6 +18,13 @@ function time(h, m, lang) {
 /** Closing time: 26:00 is 2:00, 00:00 and 23:59 are 24:00. */
 const end = (h, m, lang) => (`${h}:${m}` === '23:59' || +h + +m === 0 ? time(24, '00', lang) : time(h > 24 ? h - 24 : h, m, lang));
 
+/** [[570, 1020]] → "9:30–17 Uhr"; [] → "geschlossen" */
+export function spansText(spans, lang) {
+  if (!spans.length) return WORDS[lang].off;
+  const f = (m, fn) => fn(String(Math.floor(m / 60)), String(m % 60).padStart(2, '0'), lang);
+  return spans.map(([a, b]) => `${f(a, time)}–${f(b, end)}`).join(', ') + (lang === 'de' ? '\u00a0Uhr' : '');
+}
+
 /** Lines of text, or null when the entry is not simple. */
 export function hoursLines(text, lang) {
   const w = WORDS[lang];

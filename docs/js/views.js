@@ -2,7 +2,8 @@
 import { t, tn, num, temp, clock, duration, districts, distance, dateLong, dateShort, getLang, LANGS } from './i18n.js';
 import { STEP, STEPS, SHADE, PARTIAL, TREE, SUN, SET } from './model.js';
 import { stateSvg, ICONS, GREY_SUN } from './icons.js';
-import { hoursLines } from './hours-text.js';
+import { stretches } from './logic.js';
+import { hoursLines, spansText } from './hours-text.js';
 import { dayDate } from './time.js';
 import { sky } from './weather.js';
 import { UNKNOWN, CLOSED, ALWAYS, HOLIDAY } from './hours.js';
@@ -62,8 +63,8 @@ export function verdict(D, i, k, isToday = false, grey = never) {
   const code = D.code(i, k), next = D.sunnyFrom(i, k);
   if (code === SUN) return t(grey(D, k) ? 'clearUntil' : 'sunUntil', { t: clock(D.sunnyUntil(i, k) * STEP) });
   if (next === k) return t('gap', { t: clock(D.sunnyUntil(i, k) * STEP) }); // a closed gap of up to 10 minutes
-  if (next > k) return t(grey(D, next) ? 'clearFrom' : code === PARTIAL ? 'sunFromPart' : 'sunFrom', { t: clock(next * STEP) });
-  if (code === PARTIAL || (code === TREE && !D.leaves)) return stateName(code, D.leaves);
+  if (next > k) return grey(D, next) ? t('clearFrom', { t: clock(next * STEP) }) : code === TREE ? t('sunFromTree', { s: stateName(code, D.leaves), t: clock(next * STEP) }) : t(code === PARTIAL ? 'sunFromPart' : 'sunFrom', { t: clock(next * STEP) });
+  if (code === PARTIAL || code === TREE) return stateName(code, D.leaves);
   return D.sunnyFrom(i, 0) < 0 ? t('noneDay') : t(isToday ? 'noMore' : 'noMoreDay');
 }
 
@@ -71,6 +72,7 @@ export function detailHead(v, i, D, k, isToday, grey) {
   return `<div class="dhead"><button class="icb" id="back" type="button" aria-label="${t('back')}">${ICONS.back}</button>`
     + `<h2 class="big" id="dname" tabindex="-1">${esc(v.name)}</h2>`
     + `<button class="icb" id="share" type="button" aria-label="${t('share')}">${ICONS.share}</button></div>`
+    + (outOfSeason(v, D.day) ? `<p class="sub" id="season">${t('offLong')}</p>` : '')
     + `<p class="verdict" id="verdict">${verdictHtml(D, i, k, isToday, grey)}</p>`;
 }
 export const verdictHtml = (D, i, k, isToday, grey = never) => `${stateSvg(D.code(i, k) === SUN && grey(D, k) ? GREY_SUN : D.code(i, k))}<span>${esc(verdict(D, i, k, isToday, grey))}</span>`;
@@ -100,10 +102,20 @@ export function sunBar(D, i) {
     + `<g fill="url(#tr)">${tree}</g><g fill="#ffc91f">${sun}</g></svg><i></i></div><div class="hrs" aria-hidden="true">${hours}</div>`
     + `<p class="lg"><span style="--c:#ffc91f">${t('legendSun')}</span>${tree ? `<span class="trees">${t('legendTree')}</span>` : ''}<span style="--c:var(--shade)">${t('legendShade')}</span></p>`;
 }
-const periodsText = (D, i) => {
-  const p = D.periods(i);
-  return p.length ? p.map((x) => `${clock(x.from)}–${clock(x.to)}`).join(', ') : t('noPeriods');
-};
+const spanText = (p) => p.map((x) => `${clock(x.from)}–${clock(x.to)}`).join(', ');
+/** Without full sun: light through trees or on a part of the terrace is worth a word. */
+export function noSunText(D, i) {
+  const tree = stretches(D, i, TREE), part = stretches(D, i, PARTIAL);
+  return tree.length ? t('treeOnly', { p: spanText(tree) }) : part.length ? t('partOnly', { p: spanText(part) }) : t('noPeriods');
+}
+const periodsText = (D, i) => spanText(D.periods(i)) || noSunText(D, i);
+
+/** Opening hours below the present state: the whole week when the entry is simple, else the hours of the chosen day. */
+function hoursMore(H, v, i) {
+  if (!v.hours) return '';
+  const lines = hoursLines(v.hours, getLang()), spans = !lines && H.spans(i);
+  return `<small id="dhours">${(lines || [spans ? cap(t('dayHours', { h: spansText(spans, getLang()) })) : v.hours.replace(/^"|"$/g, '')]).map(esc).join('<br>')}</small>`;
+}
 
 export function weatherHtml(w, past, state) {
   if (state === 'loading' && !past) return t('wxLoading');
@@ -120,11 +132,11 @@ export function detailBody(v, i, D, k, H, dist, refName) {
   const ter = (v.terraces || []).filter((x, n, a) => a.findIndex((y) => y.type === x.type) === n);
   const off = (x) => outOfSeason({ terraces: [x] }, D.day);
   const dl = [
-    [t('periods'), per.length ? per.map((p) => `${clock(p.from)}–${clock(p.to)} (${duration(p.to - p.from)})`).join('<br>') : t('noPeriods')],
+    [t('periods'), per.length ? per.map((p) => `${clock(p.from)}–${clock(p.to)} (${duration(p.to - p.from)})`).join('<br>') : esc(noSunText(D, i))],
     [t('weather'), '<span id="dwx"></span>'],
     (ter.length || v.src === 'osm') && !isGround(v) && [t('terrace'), ter.map((x) => `${esc(t(`terraces.${x.type}`))}${off(x) ? `<small>${t('offSeason')}</small>` : ''}`).join('<br>') + (v.src === 'osm' ? `<small id="guess">${t('guess')}</small>` : '')],
     v.kind === 'park' && [t('ground'), t('groundPark')],
-    [t('hours'), `<span id="dopen">${esc(cap(hoursText(H, v, i, k)))}</span>${v.hours ? `<small>${(hoursLines(v.hours, getLang()) || [v.hours.replace(/([;,])(?=\S)/g, '$1 ')]).map(esc).join('<br>')}</small>` : ''}`],
+    [t('hours'), `<span id="dopen">${esc(cap(hoursText(H, v, i, k)))}</span>${hoursMore(H, v, i)}`],
     v.addr && [t('address'), `${esc(v.addr)}${v.arr ? `, 750${String(v.arr).padStart(2, '0')} Paris` : ''}`],
   ].filter(Boolean);
   return `<div class="det"><h3 class="vh">${t('dayBar')}</h3>${sunBar(D, i)}<p class="note" style="padding-inline:0" id="dpoints"></p>${v.unsure ? `<p class="warn" id="unsure">${t('unsure')}</p>` : ''}`

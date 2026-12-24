@@ -2,8 +2,8 @@
 import { loadModel, STEP, STEPS, SUN, SET, PARIS, MIN_ELEVATION } from './model.js';
 import { toParis, fromParis, addDays, isDay, hhmm, parseHhmm, dayDate, daysBetween } from './time.js';
 import { Weather, sky } from './weather.js';
-import { Hours, hoursReady, UNKNOWN, CLOSED, HOLIDAY } from './hours.js';
-import { longSunLimit, countSunny, bestStep, isLate, isGrey, GREY, kindMatches, plain, tapChoice, streetIndex, findStreets, findId } from './logic.js';
+import { Hours, hoursReady, UNKNOWN, CLOSED, OPEN, ALWAYS, HOLIDAY, isHoliday } from './hours.js';
+import { longSunLimit, countSunny, bestStep, isLate, isGrey, GREY, kindMatches, plain, tapChoice, pickSunny, lastSun, streetIndex, findStreets, findId } from './logic.js';
 import { inArea, outline } from './area.js';
 import { TimeBar } from './timebar.js';
 import { Sheet } from './sheet.js';
@@ -142,17 +142,23 @@ function ranked(k, D, kh, late) {
 }
 
 const HOURS_2 = 120 / STEP;
-/** The nearest open place in the sun at step k, seen from the user or from the middle of the map; i = -1 when there is none. */
-function nearestSunny(k) {
-  const from = S.ref || S.mid;
-  let i = -1, d = 1e9;
-  for (let j = 0; from && j < M.n; j++) {
-    const v = M.venues[j];
-    if (D.code(j, k) !== SUN || !matches(j, k) || !longEnough(j, k) || H.at(j, k) === CLOSED || v.unsure || V.outOfSeason(v, S.day)) continue;
-    const x = Math.hypot((v.lat - from.lat) * mLat, (v.lon - from.lon) * mLon);
-    if (x < d) { d = x; i = j; }
+/** Places to go to from the user or from the middle of the map at step k, with their distance. sure: only places that are known to be open. */
+function goals(k, sure) {
+  const from = S.ref || S.mid, out = [];
+  for (let i = 0; from && i < M.n; i++) {
+    const v = M.venues[i];
+    if (!matches(i, k) || H.at(i, k) === CLOSED || v.unsure || V.outOfSeason(v, S.day)) continue;
+    if (sure && H.at(i, k) !== OPEN && H.at(i, k) !== ALWAYS) continue;
+    const a = D.sunnyFrom(i, k);
+    if (a < 0 || H.at(i, a) === CLOSED || !longEnough(i, k)) continue;
+    out.push({ i, d: Math.hypot((v.lat - from.lat) * mLat, (v.lon - from.lon) * mLon), view: !!inView[i] });
   }
-  return { i, d };
+  for (const q of out) q.view ||= q.d < 500; // near enough to wait for the sun
+  return out;
+}
+/** Where to go now; with the filter "open" first the places that are certainly open. */
+function goal(k) {
+  return (S.open && pickSunny(D, k, goals(k, true).filter((q) => q.d < 1200))) || pickSunny(D, k, goals(k, false));
 }
 function headHtml(k) {
   const night = D.el[k] < MIN_ELEVATION, cloudy = grey(D, k);
@@ -175,22 +181,30 @@ function headHtml(k) {
     big = t('night');
     sub = t('nightSub', { rise: V.clock(D.rise), set: V.clock(D.set) });
   } else {
-    big = tn(cloudy ? 'cloudedN' : S.follow ? 'nSun' : 'nSunThen', n);
-    if (cloudy && w) sub = t('butGrey', { sky: `${t(`sky.${sky(w)}`)}, ${V.temp(w.temp)}` });
-    else sub = [shut ? tn(n ? 'closedN' : 'closedOnly', shut) : '', off ? tn('offSeasonN', off) : ''].filter(Boolean).join(', ')
+    big = tn(S.follow ? 'nSun' : 'nSunThen', n);
+    if (cloudy && w) { // the weather first: the sun would reach these places, but it will hardly shine
+      big = t('butGrey', { sky: `${t(`sky.${sky(w)}`)}, ${V.temp(w.temp)}` });
+      sub = tn('ifClear', n);
+    } else sub = [shut ? tn(n ? 'closedN' : 'closedOnly', shut) : '', off ? tn('offSeasonN', off) : ''].filter(Boolean).join(', ')
       || (n * 20 < all && D.maxElevation < 25 ? t('lowSun') : tn('allN', all));
   }
   // What helps now? The nearest place in the sun, a better time within two hours, else the next day.
   const isToday = S.day === today(), nowStep = isToday ? Math.ceil(toParis(Date.now()).min / STEP) : 0;
   const button = (kind, data, icon, text) => `<button class="cta${kind}" type="button" ${data}>${stateSvg(icon)}<span>${text}</span></button>`;
   let cta = '';
-  const near = night || n ? { i: -1 } : nearestSunny(k);
-  if (near.i >= 0) cta = button('', `data-near="${near.i}"`, cloudy ? GREY_SUN : SUN, `<b>${esc(M.venues[near.i].name)}</b> <small>${esc(t('nearest', { d: V.distance(near.d), t: V.clock(D.sunnyUntil(near.i, k) * STEP) }))}</small>`);
-  const kb = isLate(D, k) ? -1 : bestStep(D, bar.counts, night ? nowStep : Math.max(nowStep, k - HOURS_2), sunshine(D), night ? D.k1 : k + HOURS_2), nb = kb >= 0 ? bar.counts[kb] : 0;
-  if (nb && n < 0.6 * nb && Math.abs(kb - k) > 2) cta += button(cta ? ' second' : '', `data-go="${S.day}|${kb * STEP}"`, SUN, esc(tn('best', nb, { time: V.clock(kb * STEP) })));
-  else if (!n && near.i < 0) {
+  const place = (q, text, more = '') => button(cta ? ' second' : '', `data-near="${q.i}"`, grey(D, q.from) ? GREY_SUN : SUN, `<b>${esc(M.venues[q.i].name)}</b> <small>${esc(text)}</small>${more && `<small>${esc(more)}</small>`}`);
+  const ending = !night && k * STEP >= D.set - 120, last = ending && lastSun(D, k, goals(k, false).filter((q) => H.at(q.i, D.periods(q.i).at(-1).to / STEP - 1) !== CLOSED));
+  const near = night || n ? null : goal(k), same = near && last && near.i === last.i;
+  if (near && !same) {
+    const h = S.open ? H.at(near.i, near.from) : OPEN;
+    cta = place(near, t(near.from > near.at ? 'nearestSoon' : 'nearest', { d: V.distance(near.d), a: V.clock(near.from * STEP), t: V.clock(near.until * STEP) }), h === UNKNOWN || h === HOLIDAY ? t(h === HOLIDAY ? 'holiday' : 'unknown') : '');
+  }
+  if (last) cta += place(last, t('lastSun', { t: V.clock(last.until * STEP) }));
+  const kb = isLate(D, k) || last ? -1 : bestStep(D, bar.counts, night ? nowStep : Math.max(nowStep, k - HOURS_2), sunshine(D), night ? D.k1 : k + HOURS_2), nb = kb >= 0 ? bar.counts[kb] : 0;
+  if (nb && n < 0.6 * nb && Math.abs(kb - k) > 2) cta += button(cta ? ' second' : '', `data-go="${S.day}|${kb * STEP}"`, grey(D, kb) ? GREY_SUN : SUN, esc(tn('best', nb, { time: V.clock(kb * STEP) })));
+  else if (!n && !near && !last) {
     const { T, c, b } = (nextBest ||= bestOf(M.day(addDays(S.day, 1))));
-    if (b >= 0) cta = button('', `data-go="${T.day}|${b * STEP}"`, SUN, esc(tn(isToday ? 'bestTomorrow' : 'bestNext', c[b], { time: V.clock(b * STEP) })));
+    if (b >= 0) cta = button('', `data-go="${T.day}|${b * STEP}"`, grey(T, b) ? GREY_SUN : SUN, esc(tn(isToday ? 'bestTomorrow' : 'bestNext', c[b], { time: V.clock(b * STEP) })));
     else if (!night && !bar.counts.some((x) => x)) sub = t('noneAllDay');
   }
   return html(big, sub, cta);
@@ -221,14 +235,18 @@ function renderList(k, full) {
   const txt = [];
   if (S.open) {
     if (H.done < M.n) txt.push(t('hoursLoading'));
-    else for (const [state, key] of [[HOLIDAY, 'holidayN'], [UNKNOWN, 'unknownN']]) {
-      const n = r.filter(([, i]) => H.at(i, k) === state).length;
-      if (n) txt.push(tn(key, n));
+    else {
+      const count = (f) => r.filter(([, i]) => !V.isGround(M.venues[i]) && f(H.at(i, k))).length;
+      if (count(() => true) && !count((s) => s === OPEN)) txt.push(`${isHoliday(S.day) ? `${t('holidayDay')} ` : ''}${t('noneSure')}`);
+      else for (const [state, key] of [[HOLIDAY, 'holidayN'], [UNKNOWN, 'unknownN']]) {
+        const n = count((s) => s === state);
+        if (n) txt.push(tn(key, n));
+      }
     }
   }
   if (late) txt.push(t('nextDay'));
   const note = $('note');
-  note.hidden = !txt.length; note.textContent = txt.join(' ');
+  note.hidden = !txt.length; note.textContent = txt.join('. ');
   $('after').innerHTML = r.length > S.shown ? `<button class="more" type="button" id="more">${t('more')}</button>`
     : r.length || $('head').querySelector('.cta.plain') ? '' : `<div class="empty"><p>${t('nothing')}</p><button class="more" type="button" id="widen">${t(filtered() ? 'reset' : 'widen')}</button></div>`;
 }
@@ -259,7 +277,8 @@ function frame() {
   const final = needFinal; needFinal = false;
   const k = stepNow(), night = D.el[k] < MIN_ELEVATION;
   $('time').textContent = hhmm(Math.floor(S.min));
-  bar.setTime(S.min, night ? t('nightText', { t: V.clock(S.min) }) : `${V.clock(S.min)}, ${tn('nSunThen', bar.counts[k])}`);
+  bar.setTime(S.min, night ? t('nightText', { t: V.clock(S.min) }) : `${V.clock(S.min)}, ${S.sel >= 0 ? V.verdict(D, S.sel, k, S.day === today(), grey) : tn(grey(D, k) ? 'ifClear' : 'nSunThen', bar.counts[k])}`);
+  bar.own = S.sel >= 0 ? D.raw.subarray(S.sel * STEPS, (S.sel + 1) * STEPS) : null; // the chart belongs to what the sheet shows
   bar.draw();
   document.documentElement.style.setProperty('--now', `${Math.min(100, Math.max(0, ((S.min / STEP - D.k0) / (D.k1 - D.k0)) * 100)).toFixed(2)}%`);
   paintMarkers(k);

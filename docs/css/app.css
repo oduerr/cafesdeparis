@@ -73,9 +73,13 @@ body.full .maplibregl-ctrl-bottom-left, body.full .maplibregl-ctrl-bottom-left *
 .sub { color: var(--soft); margin-top: 3px; font-size: 15px; line-height: 1.35; }
 .cta { display: inline-flex; align-items: center; gap: 6px; margin-top: 9px; min-height: 44px; padding: 6px 16px 6px 10px; background: var(--sun); border-radius: 8px; font-weight: 650; text-align: left; line-height: 1.2; }
 .cta:active { background: #f0b900; }
-.cta small { display: block; white-space: nowrap; font-size: 14px; font-weight: 500; }
+.cta small { display: block; white-space: nowrap; font-stretch: 86%; font-size: 14px; font-weight: 500; }
 .cta b { font-weight: 700; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; overflow-wrap: anywhere; }
 .ctas .cta { min-width: min-content; }
+/* two buttons share one line */
+.ctas .cta:not(:only-child) { padding-inline: 8px 10px; }
+.ctas .cta:not(:only-child) .st { width: 22px; height: 22px; }
+.ctas .cta[data-go]:not(:only-child) { max-width: 42%; }
 .cta.plain { padding-left: 16px; }
 .ctas { display: flex; gap: 8px; }
 .cta.second { background: none; border: 1.5px solid #a9b4d3; padding: 5px 13px 5px 9px; }
@@ -88,7 +92,7 @@ body.full .maplibregl-ctrl-bottom-left, body.full .maplibregl-ctrl-bottom-left *
 .chip { position: relative; flex: none; white-space: nowrap; min-height: 38px; padding: 0 13px; border: 1.5px solid #a9b4d3; border-radius: 8px; font-weight: 600; font-stretch: 88%; font-size: 15px; background: var(--paper); }
 .chip::after { content: ''; position: absolute; inset: -4px -3px; }
 .chip[aria-pressed=true] { background: var(--enamel); border-color: var(--enamel); color: #fff; }
-.note { padding: 10px 16px 0; font-size: 14px; color: var(--soft); }
+.note { padding: 7px 16px 0; font-size: 14px; color: var(--soft); }
 .empty { padding: 18px 16px; }
 .row { width: 100%; display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; gap: 2px 11px; align-items: center; text-align: left; padding: 9px 16px 10px; border-bottom: 1px solid var(--line); }
 .row:focus-visible { outline-offset: -3px; }
@@ -193,6 +197,6 @@ dialog::backdrop { background: rgba(20, 34, 77, .5); }
 @media (min-width: 720px) and (min-height: 521px) { .chips { flex-wrap: wrap; overflow: visible; } }
 @media (max-width: 719px) and (max-height: 740px) { #bar { height: 60px; } #dock { padding-top: 6px; } }
 @media (min-width: 720px) and (max-height: 520px) { #bar { height: 56px; } #head { padding-top: 12px; } .big { font-size: 20px; } }
-@media (max-width: 380px) { #clock { gap: 10px; } #time { font-size: 38px; } .big { font-size: 21px; } #now { padding: 0 11px; } .cta { padding: 6px 12px 6px 8px; font-stretch: 88%; } .cta.second { padding: 5px 11px; } }
+@media (max-width: 380px) { .cta small { font-size: 13px; font-stretch: 74%; } #clock { gap: 10px; } #time { font-size: 38px; } .big { font-size: 21px; } #now { padding: 0 11px; } .cta { padding: 6px 12px 6px 8px; font-stretch: 88%; } .cta.second { padding: 5px 11px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
 [tabindex="-1"]:focus-visible { outline: none; }

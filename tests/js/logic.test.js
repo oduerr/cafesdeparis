@@ -2,12 +2,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Model, idHash, SUN, STEP, STEPS } from '../../docs/js/model.js';
-import { longSunLimit, countSunny, bestStep, isLate, kindMatches, plain, pause, isGrey, streetOf, streetIndex, findStreets, tapChoice, findId } from '../../docs/js/logic.js';
-import { hoursLines } from '../../docs/js/hours-text.js';
+import { longSunLimit, countSunny, bestStep, isLate, kindMatches, plain, pause, isGrey, streetOf, streetIndex, findStreets, tapChoice, findId, pickSunny, lastSun, stretches } from '../../docs/js/logic.js';
+import { hoursLines, spansText } from '../../docs/js/hours-text.js';
 import { inArea, outline } from '../../docs/js/area.js';
 import { Weather, sky } from '../../docs/js/weather.js';
 import { Hours, loadHours, isHoliday, joinRules, OPEN, CLOSED, HOLIDAY } from '../../docs/js/hours.js';
-import { verdict, weatherHtml, rowHtml, hoursText } from '../../docs/js/views.js';
+import { verdict, weatherHtml, rowHtml, hoursText, noSunText, detailBody } from '../../docs/js/views.js';
 import { setLang, t, tn } from '../../docs/js/i18n.js';
 import { addDays } from '../../docs/js/time.js';
 
@@ -140,7 +140,7 @@ test('kind filter: second kinds, pubs, missing field', () => {
 // ---------- user test of 24 December 2026 (revision 2) ----------
 test('R2: a sunny place under grey sky does not promise sun', () => {
   const m = make([{ from: 100, to: 260 }]), D = m.day('2026-06-28'), k = 150, yes = () => true, no = () => false;
-  assert.match(verdict(D, 0, k, true, yes), /^Ohne Schatten bis \d\d:\d\d, aber wohl bewölkt$/);
+  assert.match(verdict(D, 0, k, true, yes), /^Wohl bewölkt\. Bei klarem Himmel Sonne bis \d\d:\d\d$/);
   assert.match(verdict(D, 0, k, true, no), /^In der Sonne bis/);
   const row = (g) => rowHtml(m.venues[0], 0, D, k, { at: () => 0 }, null, k, g);
   assert.match(row(yes), /wohl bewölkt/); assert.match(row(yes), /#8d9cc8/); assert.doesNotMatch(row(yes), /ffc91f/);
@@ -200,6 +200,52 @@ test('last review: the rule of the next day does not cut the hours after midnigh
   h.setDay('2026-12-17'); assert.equal(hoursText(h, h.v[0], 0, 276), 'geöffnet bis 02:00'); // Thursday 23:00
   h.setDay('2026-12-18'); assert.equal(h.at(0, 12), OPEN); assert.equal(h.at(0, 30), CLOSED);
   h.setDay('2026-12-20'); assert.equal(h.at(0, 40), OPEN); assert.equal(h.at(0, 60), CLOSED);
+});
+// A day with given states: spans = [[from, to], …] in steps, one list for each place
+const fake = (places, state = SUN) => {
+  const codes = new Uint8Array(places.length * STEPS), sun = (i, k) => k < STEPS && codes[i * STEPS + k] === SUN;
+  places.forEach((spans, i) => spans.forEach(([a, b]) => codes.fill(state, i * STEPS + a, i * STEPS + b)));
+  const D = { k0: 100, k1: 250, codes, raw: codes, good: codes, leaves: true, day: '2026-06-15', code: (i, k) => codes[i * STEPS + k],
+    sunnyFrom: (i, k) => { while (k < STEPS && !sun(i, k)) k++; return k < STEPS ? k : -1; }, sunnyUntil: (i, k) => { while (sun(i, k)) k++; return k; },
+    periods: () => [] };
+  return D;
+};
+test('last polish 1: the walk counts, and some minutes of sun are not enough', () => {
+  const near = { i: 0, d: 320, view: true }, far = { i: 1, d: 700, view: true };
+  const two = fake([[[140, 152]], [[140, 180]]]); // 12:40 against 15:00, now 12:30
+  assert.equal(pickSunny(two, 150, [near, far]).i, 1);
+  assert.equal(pickSunny(fake([[[162, 200]]]), 150, [near]), null); // the wait is longer than 45 minutes
+  const left = pickSunny(fake([[[140, 154]]]), 150, [near]); // nothing better: what is left after the walk
+  assert.deepEqual([left.i, left.at, left.until, left.rest], [0, 152, 154, 2]);
+  assert.equal(pickSunny(fake([[[140, 151]]]), 150, [near]), null); // over before the arrival
+  const soon = fake([[[156, 190]], [[140, 157]]]); // 13:00 for long and near, or 25 minutes now but far
+  assert.equal(pickSunny(soon, 150, [near, { i: 1, d: 1200, view: true }]).i, 0);
+  assert.equal(pickSunny(soon, 150, [{ ...near, view: false }, { i: 1, d: 300, view: true }]).i, 1); // no waiting outside the view
+  assert.equal(pickSunny(fake([[[140, 170]], [[140, 170]]]), 150, [far, near]).i, 0);
+});
+test('last polish 1: the last sun of the day', () => {
+  const D = fake([[[200, 230]], [[180, 240], [244, 249]], [[200, 249]]]), L = [{ i: 0, d: 100 }, { i: 1, d: 900 }, { i: 2, d: 500 }];
+  const q = lastSun(D, 220, L); assert.deepEqual([q.i, q.until], [2, 249]);
+  assert.equal(lastSun(D, 220, [L[1]]).until, 249); assert.equal(lastSun(D, 220, [L[0]]).until, 230);
+  assert.equal(lastSun(D, 249, L), null);
+});
+test('last polish 2: light only through trees', () => {
+  const D = fake([[[140, 150], [154, 180]]], 2);
+  assert.deepEqual(stretches(D, 0, 2), [{ from: 700, to: 900 }]);
+  assert.equal(noSunText(D, 0), 'Nur durch Bäume, etwa 11:40–15:00');
+  assert.equal(verdict(D, 0, 145), t('states.tree'));
+  assert.equal(verdict({ ...D, leaves: false }, 0, 145), t('states.light'));
+  assert.equal(noSunText(fake([[]]), 0), t('noPeriods'));
+});
+test('last polish 7: hours of the chosen day for entries that are not simple', async () => {
+  await loadHours();
+  const h = new Hours(['May-Aug: Mo-Fr 08:00-21:30; Sa-Su 09:00-21:30', 'Mo-Fr 08:00-19:00; Dec 28 off', 'Mo-Su 18:00-02:00', '"Ouverture prochainement"'].map((hours) => ({ id: 'x', name: 'x', kind: 'bar', hours })));
+  h.setDay('2026-06-15');
+  assert.deepEqual(h.spans(0), [[480, 1290]]); assert.equal(spansText(h.spans(0), 'de'), '8–21:30\u00a0Uhr'); assert.equal(spansText(h.spans(0), 'fr'), '8\u00a0h–21\u00a0h\u00a030');
+  assert.deepEqual(h.spans(2), [[1080, 1560]]); assert.equal(spansText(h.spans(2), 'de'), '18–2\u00a0Uhr');
+  h.setDay('2026-12-28'); assert.deepEqual(h.spans(1), []); assert.equal(spansText([], 'de'), 'geschlossen');
+  const D = make([{ from: 100, to: 260 }]).day('2026-06-15'), html = (i) => { h.setDay('2026-06-15'); return detailBody(h.v[i], 0, D, 150, { at: () => h.at(i, 150), until: () => h.until(i, 150), pastMidnight: () => h.pastMidnight(i), spans: () => h.spans(i) }, null, ''); };
+  assert.match(html(0), /An diesem Tag 8–21:30/); assert.doesNotMatch(html(0), /May-Aug/); assert.match(html(2), /täglich 18–2/);
 });
 test('R2: which place does a finger mean', () => {
   assert.deepEqual(tapChoice([{ i: 1, d: 3 }, { i: 2, d: 18 }]), [1]);

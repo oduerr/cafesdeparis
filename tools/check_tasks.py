@@ -71,6 +71,20 @@ def page(b, w=390, h=844, lang="de-DE", hash_="", wait=True, init=None, block=No
 head = "document.querySelector('#head .big').textContent"
 
 
+def weather(sun, cloud):  # a forecast that is the same at every hour
+    def prep(p):
+        def give(r):
+            t0 = 1798000000 // 86400 * 86400
+            n = 24 * 12
+            h = {"time": [t0 + 3600 * i for i in range(n)], "cloud_cover": [cloud] * n, "sunshine_duration": [sun * 3600] * n, "temperature_2m": [9.0] * n, "direct_radiation": [100] * n}
+            r.fulfill(content_type="application/json", headers={"access-control-allow-origin": "*"}, body=json.dumps({"hourly": h}))
+        p.route("**/api.open-meteo.com/**", give)
+    return prep
+
+
+sunny, dull = weather(1, 5), weather(0.1, 90)
+
+
 def near_menilmontant(b):
     """Sunny café at 17:00 on 15 June near Ménilmontant, all by hand."""
     p = page(b)
@@ -191,7 +205,7 @@ def regressions(b):
     p.wait_for_timeout(900); p.click("[data-f=open]"); p.wait_for_function("__app.H.done===__app.M.n"); p.wait_for_timeout(500)
     ok("3 open at 20:00 after sunset", "geschlossen" not in p.inner_text("#list") and "nächsten Tag" in p.inner_text("#note") and "unbekannt" in p.inner_text("#note"), p.inner_text("#note"))
     # 4
-    p = page(b, hash_="#d=2026-12-26&t=12:00")
+    p = page(b, hash_="#d=2026-12-26&t=12:00", prep=sunny)
     a = p.evaluate("getComputedStyle(document.body)&&document.querySelector('#slider').getAttribute('aria-valuetext')")
     p.click("[data-f=long]"); p.wait_for_timeout(500)
     h, v = p.evaluate(head), p.get_attribute("#slider", "aria-valuetext")
@@ -303,17 +317,6 @@ def usertest(b):
     rows = """(() => { const s=document.querySelector('#scroll').getBoundingClientRect();
       return [...document.querySelectorAll('#list .row')].filter(r=>{const q=r.getBoundingClientRect(); return q.top>=s.top-1&&q.bottom<=s.bottom+1}).length })()"""
 
-    def weather(sun, cloud):  # a forecast that is the same at every hour
-        def prep(p):
-            def give(r):
-                t0 = 1798000000 // 86400 * 86400
-                n = 24 * 12
-                h = {"time": [t0 + 3600 * i for i in range(n)], "cloud_cover": [cloud] * n, "sunshine_duration": [sun * 3600] * n, "temperature_2m": [9.0] * n, "direct_radiation": [100] * n}
-                r.fulfill(content_type="application/json", headers={"access-control-allow-origin": "*"}, body=json.dumps({"hourly": h}))
-            p.route("**/api.open-meteo.com/**", give)
-        return prep
-
-    sunny, dull = weather(1, 5), weather(0.1, 90)
     # 1 closed places
     p = page(b, hash_="#d=2026-12-26&t=10:15", prep=sunny); p.wait_for_function("__app.H.done===__app.M.n"); p.wait_for_timeout(500)
     q = p.evaluate("""(() => { const {M,H,map}=__app,D=__app.D,k=123; let open=0,shut=0; const list=[...document.querySelectorAll('#list .row')].map(r=>+r.dataset.i);
@@ -328,13 +331,13 @@ def usertest(b):
     ok("U2 markers without a yellow sun", p.evaluate("[...__app.codes].every(c=>(c&15)!==3) && [...__app.codes].some(c=>(c&15)===5)"), p.inner_text("#head").replace("\n", " | "))
     p.screenshot(path=OUT / "u2.png")
     p.goto(BASE + "#d=2026-12-26&t=11:00&v=" + p.evaluate(f"__app.M.venues[{i}].id")); p.reload(); p.wait_for_selector("#dname"); p.wait_for_timeout(1500)
-    ok("U2 detail", "aber wohl bewölkt" in p.inner_text("#verdict"), p.inner_text("#verdict")); p.screenshot(path=OUT / "u2d.png")
+    ok("U2 detail", "Wohl bewölkt. Bei klarem Himmel Sonne" in p.inner_text("#verdict"), p.inner_text("#verdict")); p.screenshot(path=OUT / "u2d.png")
     # 3 first screen
     for w, h in ((390, 660), (393, 659), (412, 860), (390, 844), (360, 640)):
         for lang in ("de-DE", "fr-FR"):
             p = page(b, w, h, lang, "#d=2026-12-26&t=12:30", prep=sunny); p.wait_for_timeout(500)
             n = p.evaluate(rows); mapH = p.evaluate("document.querySelector('#sheet').getBoundingClientRect().top - document.querySelector('#top').getBoundingClientRect().bottom")
-            ok(f"U3 {w}x{h} {lang[:2]}: two rows and some map", n >= 2 and mapH >= (110 if w > 360 else 100), f"{n} rows, {mapH:.0f} px of map")
+            ok(f"U3 {w}x{h} {lang[:2]}: two rows and some map", n >= 2 and mapH >= (110 if w > 360 else 85), f"{n} rows, {mapH:.0f} px of map")
             line = p.evaluate("[...document.querySelectorAll('#wx span')].every(e=>e.getClientRects().length===1 && e.getBoundingClientRect().right <= document.querySelector('#now').getBoundingClientRect().left)")
             ok(f"U11 {w}x{h} {lang[:2]}: one line in the blue bar", line, p.inner_text("#wx"))
             p.screenshot(path=OUT / f"u3-{w}x{h}-{lang[:2]}.png"); p.context.close()
@@ -427,6 +430,47 @@ def last_review(b):
     ok("no console errors (last review)", not p.errs, p.errs[:3])
 
 
+def polish(b):
+    """Eight findings of the final user test."""
+    rows = """(() => { const s=document.querySelector('#scroll').getBoundingClientRect();
+      return [...document.querySelectorAll('#list .row')].filter(r=>{const q=r.getBoundingClientRect(); return q.top>=s.top-1&&q.bottom<=s.bottom+1}).length })()"""
+    find = "(cond => { const D=__app.D,{M,H}=__app; for (let i=0;i<M.n;i++) if (cond(i,D,M.venues[i],H)) return M.venues[i].id })"
+    for lang in ("de-DE", "fr-FR"):
+        for w, h in ((390, 660), (412, 860), (360, 640)):
+            n = f"{lang[:2]}-{w}"
+            de = lang == "de-DE"
+
+            def shot(name):
+                p.screenshot(path=OUT / f"{name}-{n}.png")
+            p = page(b, w, h, lang, "#d=2026-12-26&t=12:30", geolocation={"longitude": 2.3835, "latitude": 48.8665}, permissions=["geolocation"], prep=sunny)
+            p.click("#locate"); p.wait_for_function("__app.H.done===__app.M.n"); p.wait_for_timeout(1500); shot("p1")
+            rest = p.evaluate("(() => { const e=document.querySelector('[data-near]'); if(!e) return null; const i=+e.dataset.near,D=__app.D,a=D.sunnyFrom(i,150); return [__app.M.venues[i].name, (D.sunnyUntil(i,a)-a)*5, a*5] })()")
+            ok(f"P1 {n} goal with enough sun", rest and rest[1] >= 20, f"{rest}; {p.inner_text('#head')}".replace("\n", " | "))
+            p = page(b, w, h, lang, "#d=2027-06-21&t=20:30", prep=sunny); p.wait_for_function("__app.H.done===__app.M.n"); p.wait_for_timeout(500); shot("p1late")
+            ok(f"P1 {n} buttons fit", p.evaluate("[...document.querySelectorAll('.ctas .cta')].every(e=>e.getBoundingClientRect().right<=innerWidth-14)"))
+            ok(f"P1 {n} last sun", ("Letzte Sonne:" if de else "Dernier soleil") in p.inner_text("#head"), p.inner_text("#head").replace("\n", " | "))
+            tree = p.evaluate(find + "((i,D)=>D.sunnyFrom(i,0)<0&&D.code(i,200)===2)")
+            p = page(b, w, h, lang, f"#v={tree}&d=2027-06-21&t=16:40", prep=sunny); shot("p2")
+            x = p.inner_text("#verdict") + " / " + p.inner_text(".det dd >> nth=0")
+            ok(f"P2 {n} trees", ("Baumschatten" if de else "ombre des arbres") in x and ("Nur durch Bäume" if de else "à travers les arbres") in x, x)
+            p = page(b, w, h, lang, "#d=2026-12-26&t=11:00", prep=dull); p.wait_for_timeout(300); shot("p3")
+            ok(f"P3 {n} weather first", ("Wohl keine Sonne" if de else "Pas de soleil prévu") in p.evaluate(head) and p.locator("#head .cta polygon[fill='#ffc91f']").count() == 0, p.inner_text("#head").replace("\n", " | "))
+            p.click("#list .row >> nth=0"); p.wait_for_timeout(900); shot("p3d")
+            p = page(b, w, h, lang, "#d=2026-12-25&t=14:00", prep=dull); p.click("[data-f=open]"); p.wait_for_function("__app.H.done===__app.M.n"); p.wait_for_timeout(900); shot("p5")
+            r = p.evaluate(rows)
+            ok(f"P5 {n} two rows with the filter, honest note", r >= (2 if w > 360 else 1) and ("Feiertag" if de else "férié") in p.inner_text("#note"), f"{r} rows; {p.inner_text('#note')} / {p.inner_text('#head')}".replace("\n", " | "))
+            v = p.evaluate(find + "((i,D,v)=>v.name==='Parc de Belleville')")
+            p = page(b, w, h, lang, f"#v={v}&d=2026-12-26&t=12:30", prep=sunny); p.click("#grip"); p.wait_for_timeout(600); shot("p7")
+            ok(f"P7 {n} hours of the day", ("An diesem Tag 9" if de else "Ce jour-là 9") in p.inner_text("#dhours"), p.inner_text("#dhours"))
+            v = p.evaluate(find + "((i,D,v)=>v.terraces&&v.terraces.length&&v.terraces.every(x=>x.season)&&D.periods(i).length)")
+            p = page(b, w, h, lang, f"#v={v}&d=2026-12-26&t=12:30", prep=sunny); p.wait_for_timeout(400); shot("p8")
+            ok(f"P8 {n} season below the name", p.locator("#season").is_visible(), p.inner_text("#head").replace("\n", " | "))
+            ok(f"P6 {n} the slider speaks about this place", ("Orte" if de else "lieux") not in p.get_attribute("#slider", "aria-valuetext"), p.get_attribute("#slider", "aria-valuetext"))
+            ok(f"no console errors (polish {n})", not p.errs, p.errs[:3])
+            for c in b.contexts:
+                c.close()
+
+
 def speed(b):
     for thr in (1, 4):
         p = page(b, hash_="#d=2026-06-15&t=12:00")
@@ -442,7 +486,7 @@ def speed(b):
     print("day table:", p.evaluate("(()=>{const t=performance.now();__app.M.day('2027-05-05');return performance.now()-t})()"), "ms; data ready, map ready:", p.evaluate("['data-ready','map-ready'].map(n=>Math.round(performance.getEntriesByName(n)[0].startTime))"), "ms")
 
 
-GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, speed)
+GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, polish, speed)
 todo = ARGS[1:]
 if not todo:
     run = lambda g: subprocess.Popen([sys.executable, __file__, str(OUT / g), "--browser", BROWSER, g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

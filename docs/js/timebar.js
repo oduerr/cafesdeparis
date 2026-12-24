@@ -13,6 +13,7 @@ export class TimeBar {
     this.counts = new Uint16Array(STEPS);
     this.cloud = new Float32Array(STEPS).fill(1); // expected share of sunshine
     this.max = 1;
+    this.own = null; // steps of one place (5 points: sun in bits 0-2, trees above) while it is open
     this.pad = 9;
     const set = (e, final) => {
       const r = box.getBoundingClientRect();
@@ -67,7 +68,16 @@ export class TimeBar {
     c.fillStyle = '#16307a';
     c.fillRect(X(k0) - bw / 2, top, w - 2 * pad + bw, base - top);
     // two passes: clouds expected (grey-blue) and sun expected (yellow)
-    for (let pass = 0; pass < 2; pass++) {
+    if (this.own) {
+      const u = (base - top - 2) / 5;
+      for (let k = k0; k <= k1; k++) {
+        const s = this.own[k] & 7, n = this.own[k] >> 3;
+        c.fillStyle = '#7d9b62';
+        if (n) c.fillRect(X(k) - bw / 2, base - (s + n) * u, bw + 0.3, n * u);
+        c.fillStyle = this.cloud[k] >= GREY ? '#ffc91f' : '#aebbdf';
+        if (s) c.fillRect(X(k) - bw / 2, base - s * u, bw + 0.3, s * u);
+      }
+    } else for (let pass = 0; pass < 2; pass++) {
       c.fillStyle = pass ? '#ffc91f' : '#aebbdf';
       for (let k = k0; k <= k1; k++) {
         if (!this.counts[k] || (this.cloud[k] >= GREY) !== !!pass) continue;

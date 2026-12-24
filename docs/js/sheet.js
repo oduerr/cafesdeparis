@@ -45,7 +45,7 @@ export class Sheet {
   heights() {
     const free = innerHeight - this.dock.offsetHeight - 76;
     const peek = Math.min(free, 22 + this.head.offsetHeight);
-    return { peek, half: Math.max(peek, Math.round(Math.min(free * 0.8, Math.max(peek + (this.needed || 190), free * 0.42)))), full: free };
+    return { peek, half: Math.max(peek, Math.round(Math.min(free * 0.87, Math.max(peek + (this.needed || 190), free * 0.42)))), full: free };
   }
 
   /** Below the head there must be room for the filters and two whole rows. */

@@ -132,6 +132,21 @@ export class Hours {
   /** Closing time after midnight in minutes (1560 = 02:00), 1440 = at midnight, -1 = stays open. */
   pastMidnight(i) { this.row(i); return this.table(this.day).over[i] || 1440; }
 
+  /** Opening times of the day in minutes, also after midnight: [[570, 1020]]; [] = closed all day, null = not known. */
+  spans(i) {
+    const r = this.row(i), out = [];
+    if (!r || r.every((x) => x === UNKNOWN)) return null;
+    for (let k = 0; k < STEPS; k++) {
+      if (r[k] !== OPEN && r[k] !== HOLIDAY) continue;
+      const a = k;
+      while (k < STEPS && r[k] === r[a]) k++;
+      const late = this.pastMidnight(i);
+      out.push([a * STEP, k < STEPS ? k * STEP : late < 0 ? 1440 : late]);
+    }
+    // what is open at midnight belongs to the evening before
+    return out.length && out[0][0] === 0 && out[0][1] < 720 ? out.slice(1) : out;
+  }
+
   /** Works through all places in small pieces, so that the page stays fluid. */
   async prepare() {
     const day = this.day;

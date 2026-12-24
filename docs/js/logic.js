@@ -47,6 +47,59 @@ export function bestStep(day, counts, from, sunshine, to = day.k1) {
   return best;
 }
 
+const WALK = (75 / 1.3) * STEP; // metres of straight line in one step: 75 m a minute, streets are 1.3 times as long
+/** Sun that somebody has who goes there at step k: {from, until, at, rest} in steps, or null. */
+function sunOf(day, k, q) {
+  const at = k + Math.ceil(q.d / WALK);
+  if (at > day.k1) return null;
+  const from = day.sunnyFrom(q.i, at);
+  if (from < 0) return null;
+  const until = day.sunnyUntil(q.i, from);
+  return { ...q, at, from, until, rest: until - from };
+}
+/**
+ * Where to go now: list = [{i, d (metres), view (in the visible map)}].
+ * At least 20 minutes of sun after the walk when there is such a place, else what is left. One minute on the way or
+ * of waiting costs 1.5 minutes of sun, and more than an hour counts no more. Only places in view may need a wait, at most 45 minutes.
+ */
+export function pickSunny(day, k, list) {
+  let best = null, top = -1e9;
+  for (const q of list) {
+    const s = sunOf(day, k, q);
+    if (!s) continue;
+    const wait = s.from - s.at;
+    if (wait > (q.view ? 45 / STEP : 0)) continue;
+    const score = Math.min(s.rest, LONG) - 1.5 * (s.from - k) - q.d / 1e5 + (s.rest >= 20 / STEP ? 1000 : 0);
+    if (score > top) { top = score; best = s; }
+  }
+  return best;
+}
+/** The last sun of the day that can still be reached; of places within 10 minutes of the latest the nearest. */
+export function lastSun(day, k, list) {
+  const all = [];
+  let end = -1;
+  for (const q of list) {
+    for (let s = sunOf(day, k, q); s; s = s.until < STEPS && s.until <= day.k1 ? sunOf(day, s.until, { ...q, d: 0 }) : null) {
+      all.push({ ...s, d: q.d });
+      end = Math.max(end, s.until);
+      if (day.sunnyFrom(q.i, s.until) < 0) break;
+    }
+  }
+  return all.filter((s) => s.until >= end - 2 && s.rest >= 2).sort((a, b) => a.d - b.d)[0] || null;
+}
+
+/** Times in minutes with a state at a place, gaps up to 30 minutes closed, moments below 15 minutes left out when there is more: [{from, to}] */
+export function stretches(day, i, state) {
+  const out = [];
+  for (let k = day.k0; k <= day.k1; k++) {
+    if (day.codes[i * STEPS + k] !== state) continue;
+    const l = out[out.length - 1];
+    if (l && k * STEP - l.to <= 30) l.to = (k + 1) * STEP; else out.push({ from: k * STEP, to: (k + 1) * STEP });
+  }
+  const long = out.filter((x) => x.to - x.from >= 15);
+  return long.length ? long : out;
+}
+
 /** Kind filter: the main kind or one of the kinds in `also`; pubs belong to the bars. */
 export function kindMatches(v, kinds) {
   return !kinds.size || [v.kind, ...(v.also || [])].some((k) => kinds.has(k === 'pub' ? 'bar' : k));
