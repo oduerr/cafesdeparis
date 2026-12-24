@@ -10,11 +10,12 @@ from shapely import STRtree, points as to_points, unary_union
 from shapely.geometry import shape
 
 from pipeline import config
-from pipeline.venues import Accents, bearing, similarity, split_address
+from pipeline.venues import Accents, bare, bearing, numbers, opens_early, similarity, split_address
 
 VENUES = config.DOCS_DATA / "venues.json"
 pytestmark = pytest.mark.skipif(not (VENUES.exists() and config.VENUE_POINTS.exists()), reason="venues not built")
-KINDS = {"cafe", "bar", "pub", "restaurant", "other", "square"}
+KINDS = {"cafe", "bar", "pub", "restaurant", "other", "square", "park"}
+AREAS = {"square", "park"}
 TYPES = {"open", "closed", "summer", "counter", "parking"}
 
 
@@ -39,7 +40,9 @@ def test_schema():
     for v in venues():
         assert v["name"].strip() and v["kind"] in KINDS and v["src"] in {"city", "osm", "both"} and v["arr"] in arrs, v
         assert None not in v.values()
-        assert v["kind"] == "square" or (v["terraces"] and v["addr"]), v
+        assert v["kind"] in AREAS and not v["terraces"] or v["terraces"] and v["addr"], v
+        assert v.get("also") in (None, ["cafe"]) and not (v.get("also") and v["kind"] in AREAS | {"cafe"}), v
+        assert v.get("unsure") in (None, True)
         assert 0 <= v.get("facing", 0) < 360
         assert re.fullmatch(r"(node|way|relation)/\d+", v.get("osm", "node/1"))
         assert v.get("web", "http").startswith("http")
@@ -64,7 +67,7 @@ def test_every_venue_in_its_district():
     for v, p, all5 in zip(venues(), to_points(np.c_[x, y]), pts()):
         # a border square (Bastille, République, Nation) is shared: its points may lie in the next district
         assert both.distance(p) <= (200 if v["kind"] == "square" else 5), v["name"]
-        if v["kind"] != "square":
+        if v["kind"] not in AREAS:
             assert d[f"751{v['arr']:02d}"].distance(p) <= 25, v["name"]
         assert np.hypot(*(all5 - [p.x, p.y]).T).min() < 0.2, v["name"]     # lat/lon is one of the points
 
@@ -88,7 +91,36 @@ def test_points_on_open_ground():
 
 def test_spread():
     size = np.ptp(pts(), axis=1).max(1)
-    assert size.min() > 0.4 and size[[v["kind"] != "square" for v in venues()]].max() < 60
+    assert size.min() > 0.4 and size[[v["kind"] not in AREAS for v in venues()]].max() < 60
+
+
+def test_parks():
+    parks = [(v, p) for v, p in zip(venues(), pts()) if v["kind"] == "park"]
+    assert 30 <= len(parks) <= 60
+    names = " ".join(v["name"] for v, _ in parks)
+    assert "Belleville" in names and "TEP" not in names and "Petite Ceinture" not in names
+    if config.CLS.exists() and config.GRID.exists():
+        g, cls = json.loads(config.GRID.read_text()), np.load(config.CLS, mmap_mode="r")
+        for v, p in parks:
+            c, r = ((p[:, 0] - g["x0"]) // g["res"]).astype(int), ((g["y1"] - p[:, 1]) // g["res"]).astype(int)
+            assert (cls[r, c] == 0).all(), v["name"]
+            assert np.ptp(p, axis=0).max() > 10, v["name"]
+
+
+def test_corrections():
+    """Results of the audit of December 2026: stale OSM names, merge errors, kinds."""
+    by = {}
+    for v in venues():
+        by.setdefault(v["name"], []).append(v)
+    for gone in ("Les Tontons Bringueurs", "Le Houblon du Vin ème", "Lelagny", "Le Falstaff", "Fanie", "WePok",
+                 "Café de l'Industrie", "Le Barbouquin", "Place de la Porte de Montreuil"):
+        assert gone not in by, gone
+    for name in ("Chez Hubert", "Ni Moi Ni Toi", "La Plaine", "Tabac du Soleil", "Samourïce", "Le Lagny", "Falstaff",
+                 "Façon des boulangers", "La Place verte", "Café Gambetta"):
+        assert len(by.get(name, [])) == 1, name
+    assert by["Crudo"][0]["kind"] == "restaurant" and by["Aimer"][0]["kind"] == "bar"
+    assert by["Ampelia"][0].get("unsure") and "osm" not in by["Chez Hubert"][0]
+    assert by["Café Charbon"][0]["also"] == ["cafe"]
 
 
 def test_accents():
@@ -107,4 +139,7 @@ def test_helpers():
     assert a.title("SANDY'S BAR") == "Sandy's Bar"
     assert split_address("12BIS RUE DE LA CHINE")[:2] == ("12", "bis")
     assert similarity("CAFE JULIETTE", "Juliette") > 0.85 > 0.6 > similarity("Le Rallye", "Chez Prosper")
+    assert bare("Le Lagny") == bare("Lelagny") and bare("Le Falstaff") == bare("Falstaff") != bare("Le Lagny")
+    assert numbers("10-12") == {10, 11, 12} and numbers("12 bis rue X") == {12} and numbers("rue X") == set()
+    assert opens_early("Mo-Fr 07:30-20:00") and opens_early("09:00-17:00") and not opens_early("Mo-Su 18:00-02:00")
     assert abs((bearing(654000, 6862000, 0, 1) + 180) % 360 - 180 + 0.45) < 0.1     # grid north is 0.45° west

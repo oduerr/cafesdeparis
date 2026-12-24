@@ -94,7 +94,9 @@ def osm_venues(path):
  relation["highway"="pedestrian"](area.z);
  nwr["tourism"~"^(hotel|hostel)$"](area.z);
  nwr["leisure"~"^(park|garden|outdoor_seating)$"]["name"](area.z);
-);out tags geom;""")
+ nwr["natural"="water"](area.z);
+ nwr["leisure"~"^(pitch|sports_centre|swimming_pool)$"](area.z);
+);out meta geom;""")                                      # meta: date of the last edit
 
 
 def sirene(path, terraces):
@@ -102,7 +104,7 @@ def sirene(path, terraces):
     The API allows about 7 requests a second; the answer is saved now and then, so a stop loses little."""
     old = json.loads(path.read_text()) if path.exists() else {}
     want = {str(f["properties"]["siret"] or "").strip() for f in json.loads(terraces.read_text())["features"]}
-    todo = sorted(s for s in want if len(s) == 14 and s.isdigit() and s not in old)
+    todo = sorted(s for s in want if len(s) == 14 and s.isdigit() and "start" not in old.get(s, {"start": None} if s in old and not old[s] else {}))
 
     def one(siret):
         for k in range(5):
@@ -132,6 +134,7 @@ def sirene(path, terraces):
                 "enseignes": est.get("liste_enseignes"), "nom_commercial": est.get("nom_commercial"),
                 "sole_trader": u.get("nature_juridique") == "1000",
                 "company": u.get("nom_raison_sociale"),
+                "start": est.get("date_debut_activite") or est.get("date_creation"),
                 "open": est.get("etat_administratif"), "closed_on": est.get("date_fermeture"),
                 "lat": est.get("latitude"), "lon": est.get("longitude"), "address": est.get("adresse")}
             if i % 200 == 199:

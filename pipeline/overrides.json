@@ -1,0 +1,125 @@
+{
+  "comment": "Corrections by hand, each with its reason. city: row name and address as in the city list; osm: id to match, or null for no match; old_tenant: OSM objects that must not come back as an own venue. osm: places without outdoor_seating tag that have a terrace. kinds: kind of city venues that neither OSM nor the activity code settles, judged by the name. not_also_cafe: names that the rule for `also` gets wrong.",
+  "city": [
+    {
+      "city": "CHEZ HUBERT",
+      "addr": "1 RUE BOYER",
+      "osm": null,
+      "old_tenant": ["node/5940231851"],
+      "kind": "bar",
+      "reason": "Company opened 2025-10-15; the company of Les Tontons Bringueurs (OSM name) closed 2025-12-08."
+    },
+    {
+      "city": "NI MOI NI TOI",
+      "addr": "15 BOULEVARD DE MÉNILMONTANT",
+      "osm": null,
+      "old_tenant": ["node/5843939285"],
+      "kind": "bar",
+      "reason": "Opened 2026-08-14, the day on which the company Le Père Lachaise (OSM name) closed; OSM was edited ten days later for another reason."
+    },
+    {
+      "city": "LE 150",
+      "addr": "77 AVENUE GAMBETTA",
+      "osm": "node/2207102109",
+      "name": "La Plaine",
+      "kind": "cafe",
+      "reason": "Trade name in the company register and in the website of the OSM object; Le Houblon du Vin ème is a name from 2013."
+    },
+    {
+      "city": "TABAC DU SOLEIL",
+      "addr": "36 RUE SERVAN",
+      "osm": null,
+      "old_tenant": ["node/3145615366"],
+      "kind": "cafe",
+      "reason": "Company of the permit since 2022-08; the OSM name Le Diplomate dates from 2014."
+    },
+    {
+      "city": "AMPELIA",
+      "addr": "63 RUE JEAN-PIERRE TIMBAUD",
+      "osm": null,
+      "kind": "restaurant",
+      "unsure": true,
+      "reason": "Permit is for Ampelia (opened 2025-03), not for the spice shop next to it in OSM. Its company number closed on 2026-06-15."
+    },
+    {
+      "city": "SAMOURÏCE",
+      "addr": "203 RUE DU FAUBOURG SAINT ANTOINE",
+      "osm": null,
+      "kind": "restaurant",
+      "reason": "Audit: the café L'As de trèfle (OSM) and the permit holder Samourïce are different places."
+    },
+    {
+      "city": "SARL FANIE",
+      "addr": "162 AVENUE LEDRU ROLLIN",
+      "osm": "node/6496145377",
+      "reason": "Fanie is the company of the bakery Façon des boulangers at the same address."
+    },
+    {
+      "city": "L'AUTOBUS",
+      "addr": "65 RUE DE LAGNY",
+      "osm": "node/1907153763",
+      "reason": "OSM renamed the object from L'Autobus to La Terrasse verte in 2026-05: same place."
+    },
+    {
+      "city": "PERMATH",
+      "addr": "67 BOULEVARD DE MENILMONTANT",
+      "osm": "node/293986566",
+      "reason": "Same corner, OSM has number 65; Permath is only the company name."
+    },
+    {
+      "city": "PEPPE PIZZA BASTILLE",
+      "addr": "11 RUE FAIDHERBE",
+      "osm": "node/1005646330",
+      "reason": "Same pizzeria, OSM has number 9."
+    },
+    {
+      "city": "BGE PARIS",
+      "addr": "20 AVENUE DE LA REPUBLIQUE",
+      "osm": "node/12756728794",
+      "reason": "BGE Paris is the company name of the restaurant Bolkiri; judged right in the audit."
+    },
+    {
+      "city": "PARIBUS",
+      "addr": "23 RUE DES PYRENEES",
+      "osm": null,
+      "reason": "Paribus and Délices Bobun 23 (OSM) are two active companies with number 23: two places."
+    },
+    {
+      "city": "TROPICAL POKÉ",
+      "addr": "33 RUE DES PYRENEES",
+      "osm": null,
+      "old_tenant": ["node/10238146115"],
+      "reason": "The company of WePok (OSM name) closed on 2026-10-30, Tropical Poké has been there since 2024-07."
+    }
+  ],
+  "osm": {
+    "node/332086570": {
+      "terrace": {
+        "len": 10.0,
+        "wid": 3.0
+      },
+      "reason": "La Place Verte, 105 rue Oberkampf: large terrace according to Time Out; no permit in the city list, size assumed."
+    }
+  },
+  "not_also_cafe": [
+    "Saveurs des Antilles Ménilmontant",
+    "Le Paradis du Fruit",
+    "Tempilenti",
+    "Masaikuta",
+    "L’insomniac",
+    "Bistrot Père"
+  ],
+  "kinds": {
+    "Chevere": "restaurant",
+    "Strada Food": "restaurant",
+    "Xiao": "restaurant",
+    "Cuisto": "restaurant",
+    "Crispy Republic": "restaurant",
+    "Crudo": "restaurant",
+    "Viet Phê": "restaurant",
+    "La Kaz à Shake": "restaurant",
+    "Ococorico": "restaurant",
+    "Cocotte": "restaurant",
+    "Aimer": "bar"
+  }
+}

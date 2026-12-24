@@ -17,6 +17,7 @@ from difflib import SequenceMatcher
 
 import numpy as np
 from pyproj import Geod, Transformer
+from scipy import ndimage
 from shapely import STRtree, contains_xy, unary_union
 from shapely.geometry import LineString, Point, Polygon, shape
 from shapely.ops import nearest_points, polygonize
@@ -37,6 +38,10 @@ TO_L93 = Transformer.from_crs("EPSG:4326", config.CRS, always_xy=True).transform
 TO_WGS = Transformer.from_crs(config.CRS, "EPSG:4326", always_xy=True).transform
 GEOD = Geod(ellps="GRS80")
 
+NO_SQUARE = {"place de la porte de montreuil", "place de la porte de bagnolet",       # road junctions, a car park
+             "place du general tessier de marguerittes"}
+PARK_MIN_M2 = 1000     # ground of a park without trees, buildings and water
+NO_PARK = r"\btep\b|petite ceinture|terrain|stade"
 FOOD = {"cafe", "bar", "pub", "restaurant", "fast_food", "ice_cream", "biergarten", "food_court", "nightclub"}
 SNACK_SHOPS = {"bakery", "pastry", "coffee", "tea", "wine", "deli", "chocolate"}
 OTHER = {"theatre", "arts_centre", "cinema", "social_centre", "community_centre"}
@@ -74,6 +79,16 @@ def similarity(a, b):
     if small <= large and sum(map(len, small)) >= 4:
         core = max(core, 0.9)
     return max(core, full if core > 0.5 else 0)
+
+
+def full_ratio(a, b):
+    a, b = "".join(words(a)), "".join(words(b))
+    return SequenceMatcher(None, a, b).ratio() if a and b else 0.0
+
+
+def bare(name):
+    """Name without articles and spaces: Le Lagny = Lelagny, Le Falstaff = Falstaff."""
+    return re.sub(r"^(le|la|les|l|au|aux)(?=\w{4})", "", "".join(words(name)))
 
 
 LOWER = set("de du des la le les à a au aux et en sur sous d l the of and un une y chez".split())
@@ -124,10 +139,19 @@ def street_key(s):
 
 
 def split_address(a):
-    m = re.match(r"\s*(\d+)\s*(?:[-/]\s*\d+\s*)?(bis|ter|quater|[a-d])?\b\s*,?\s*(.*)", a or "", re.I)
+    m = re.match(r"\s*(\d+)\s*(?:[-/]\s*\d+\s*)?(bis|ter|quater|[a-d]\b|(?<=\d)[a-z]\b)?\b\s*,?\s*(.*)", a or "", re.I)
     if not m:
         return "", "", a or ""
     return m[1], {"b": "bis", "t": "ter"}.get((m[2] or "").lower(), (m[2] or "").lower()), m[3]
+
+
+def numbers(a):
+    """All house numbers at the start of an address: '10-12' -> {10, 11, 12}."""
+    m = re.match(r"\s*(\d+)\s*(?:bis|ter|[a-z]\b)?\s*(?:[-/;,]\s*(\d+))?", a or "", re.I)
+    if not m:
+        return set()
+    a, b = int(m[1]), int(m[2] or m[1])
+    return set(range(a, b + 1)) if a <= b < a + 20 else {a, b}
 
 
 # ---------------------------------------------------------------- geometry
@@ -384,7 +408,8 @@ def city_rows(area):
 
 
 def group_rows(rows):
-    """Rows of one venue: same company number or (nearly) the same name, and close to each other."""
+    """Rows of one venue: same company number or (nearly) the same full name, and close to each other.
+    Café Gambetta, Le Gambetta and Twenty Gambetta are three places: generic words count here."""
     parent = list(range(len(rows)))
 
     def find(i):
@@ -396,7 +421,7 @@ def group_rows(rows):
         for j in tree.query(r["p"], "dwithin", 45):
             if j > i and find(i) != find(j):
                 s = rows[j]
-                if (r["siret"] and r["siret"] == s["siret"]) or similarity(r["name"], s["name"]) >= 0.88:
+                if (r["siret"] and r["siret"] == s["siret"]) or full_ratio(r["name"], s["name"]) >= 0.9:
                     parent[find(j)] = find(i)
     groups = defaultdict(list)
     for i, r in enumerate(rows):
@@ -473,7 +498,8 @@ def osm_elements():
             ps = list(polygonize(unary_union(lines)))
             poly = unary_union(ps) if ps else None
             p = poly.centroid if poly is not None else unary_union(lines).centroid
-        out.append({"id": f"{e['type']}/{e['id']}", "t": t, "p": p, "poly": poly, "name": t.get("name")})
+        out.append({"id": f"{e['type']}/{e['id']}", "t": t, "p": p, "poly": poly, "name": t.get("name"),
+                    "edited": (e.get("timestamp") or "")[:10]})
     return out
 
 
@@ -494,12 +520,36 @@ def is_food(t):
     return t.get("amenity") in FOOD
 
 
-def match(groups, osm, sirene):
-    """One OSM object per city venue at most, and the other way round. Returns {group: (osm index, how)}."""
+def legal_name_only(rows, s):
+    """The city list has the name of the company, and the register knows no other trade name."""
+    trade = [e for e in [s.get("nom_commercial"), *(s.get("enseignes") or [])]
+             if e and similarity(e, s.get("company") or "") < 0.85]
+    return not trade and similarity(rows[0]["name"], s.get("company") or "") >= 0.85
+
+
+def newer_tenant(rows, o, sirene):
+    """True if the company of the permit opened after the last edit of the OSM object: OSM shows the old tenant."""
+    found = [s for s in (sirene.get(r["siret"] or "") for r in rows) if s and s.get("open") == "A" and s.get("start")]
+    if not found or not o["edited"]:
+        return False
+    s = max(found, key=lambda v: v["start"])
+    return s["start"] > o["edited"] and not (legal_name_only(rows, s) and s["start"] < "2022")
+
+
+def other_number(rows, o):
+    a = numbers(o["t"].get("addr:housenumber") or o["t"].get("contact:housenumber"))
+    b = set().union(*(numbers(r["addr"]) for r in rows))
+    return bool(a and b and not a & b)
+
+
+def match(groups, osm, sirene, ruled):
+    """One OSM object per city venue at most, and the other way round.
+
+    ruled: {group: osm id or None} from overrides.json. Returns ({group: (osm index, how)}, ids of old tenants)."""
     cand = [i for i, o in enumerate(osm) if o["name"] and (
         is_food(o["t"]) or o["t"].get("shop") or o["t"].get("amenity") in OTHER or o["t"].get("tourism"))]
     tree = STRtree([osm[i]["p"] for i in cand])
-    pairs, close = [], defaultdict(list)
+    pairs, close, old_here = [], defaultdict(list), set()
     for gi, rows in enumerate(groups):
         names, sirets = set(), {r["siret"] for r in rows} - {None}
         for r in rows:
@@ -507,7 +557,7 @@ def match(groups, osm, sirene):
             names |= {r["name"], *re.split(r"//|\(|\)", r["name"]), s.get("nom_commercial"), *(s.get("enseignes") or [])}
             names.add(s.get("company"))
         names = [n for n in names if n and n.strip()]
-        numbers = {(split_address(r["addr"])[0], street_key(split_address(r["addr"])[2])) for r in rows}
+        here = {(split_address(r["addr"])[0], street_key(split_address(r["addr"])[2])) for r in rows}
         near = {int(k) for r in rows for k in tree.query(r["p"], "dwithin", 45)}
         for k in near:
             o = osm[cand[k]]
@@ -521,26 +571,34 @@ def match(groups, osm, sirene):
                 pairs.append((sim - d / 100 + bonus, gi, cand[k], "name"))
             if is_food(o["t"]):
                 same = (split_address(o["t"].get("addr:housenumber", "") + " ")[0],
-                        street_key(o["t"].get("addr:street") or o["t"].get("contact:street"))) in numbers
-                if same and d < 25 or d < 9:
+                        street_key(o["t"].get("addr:street") or o["t"].get("contact:street"))) in here
+                if d < 9 and (same or not o["t"].get("addr:housenumber")) and newer_tenant(rows, o, sirene):
+                    old_here.add(o["id"])
+                if (same or d < 9) and d < 12 and not other_number(rows, o):
                     close[gi].append((cand[k], same, d))
-    got, used = {}, set()
+    index = {o["id"]: i for i, o in enumerate(osm)}
+    got = {gi: (index[i], "override") for gi, i in ruled.items() if i in index}
+    used = {oi for oi, _ in got.values()}
+    stale = set()
     for score, gi, oi, how in sorted(pairs, reverse=True, key=lambda v: v[0]):
-        if gi not in got and oi not in used:
+        if gi not in got and gi not in ruled and oi not in used:
             got[gi] = (oi, how)
             used.add(oi)
     # same place, other name: take it only when it is the only possibility on both sides
     claims = defaultdict(list)
     for gi, cs in close.items():
-        if gi not in got:
+        if gi not in got and gi not in ruled:
             cs = [c for c in cs if c[0] not in used]
             best = [c for c in cs if c[1]] or cs
             if len(best) == 1:
                 claims[best[0][0]].append(gi)
     for oi, gs in claims.items():
-        if len(gs) == 1:
+        if len(gs) == 1 and newer_tenant(groups[gs[0]], osm[oi], sirene):
+            stale.add(osm[oi]["id"])
+        elif len(gs) == 1:
             got[gs[0]] = (oi, "place")
-    return got
+    # the old tenant of a permit that has no match at all must not come back as a venue of its own
+    return got, stale | (old_here - {osm[oi]["id"] for oi, _ in got.values()})
 
 
 # ---------------------------------------------------------------- what is food and drink
@@ -551,6 +609,9 @@ NAME_KIND = [("cafe", r"cafe|caffe|coffee|coffe\b|salon de the|\btea\b|espresso|
                             r"trattoria|ramen|couscous|traiteur|kitchen|cuisine|auberge|table|bao|raviol|canteen|"
                             r"tacos|poke|thai|pho\b|noodle|gourmet|bouillon|snack|rotisserie")]
 
+
+FRENCH = {"french", "coffee_shop", "regional", "brasserie", "bistro", "bistrot", "local", "sandwich", "salad"}
+NOT_CAFE = r"pizz|sushi|burger|kebab|thai|ramen|couscous|hotel|traiteur|boulanger|cave|wine|\bvin"
 
 NO_FOOD = r"cordonnerie|concept store|bureau|coiff|librairie|galerie|institut|beauty|fleur"
 
@@ -567,7 +628,7 @@ def kind_without_osm(name, naf, types=()):
     if naf.startswith("47.26"):
         return n or "cafe"                                # tobacconist with tables: café-tabac
     if naf.startswith("56.3"):
-        return "cafe" if n == "cafe" else "bar"
+        return n or "bar"
     if naf.startswith("56."):
         if re.search(NO_FOOD, plain(name)) and not n:
             return None
@@ -579,6 +640,25 @@ def kind_without_osm(name, naf, types=()):
     if naf[:2] in ("10", "47", "90") and {"parking", "closed"} & set(types):
         return n or "other"                               # shops do not get a glazed or kerbside terrace
     return n
+
+
+def opens_early(hours):
+    """Some opening time from 5:00 to 9:00."""
+    return any(5 <= int(h) < 9 or (int(h), m) == (9, "00")
+               for h, m in re.findall(r"(?:^|[\s,])(\d\d):(\d\d)\s*-", hours or ""))
+
+
+def also_cafe(v, t, naf):
+    """True for a bar or restaurant that somebody who looks for a café expects to find."""
+    if v["kind"] not in ("bar", "pub", "restaurant") or t.get("amenity") in ("fast_food", "nightclub"):
+        return False
+    if re.search(r"\bcafe\b|\bcaffe\b|\bcoffee", plain(v["name"])):
+        return True
+    cuisine = set(re.split(r"[;,]\s*", t.get("cuisine") or "")) - {""}
+    if not t or not cuisine <= FRENCH or re.search(NOT_CAFE, plain(v["name"])):
+        return False
+    h = t.get("opening_hours")
+    return opens_early(h) or (not h and v["kind"] == "restaurant" and (naf or "").startswith("56.30"))
 
 
 def display_name(rows, s, accents):
@@ -611,6 +691,8 @@ def nice_address(ground, addr, accents):
     if not name:
         name = accents.title(street)
         name = name[:1].lower() + name[1:]
+    if len(suffix) == 1:
+        num, suffix = num + suffix.upper(), ""             # 10V place de la Bastille
     return " ".join(v for v in (num, suffix, name) if v)
 
 
@@ -666,8 +748,12 @@ def spread(area, n=5):
     gx, gy = np.meshgrid(np.arange(x0 + step / 2, x1, step), np.arange(y0 + step / 2, y1, step))
     xy = np.c_[gx.ravel(), gy.ravel()]
     xy = xy[contains_xy(area, xy[:, 0], xy[:, 1])]
-    if len(xy) < n:
-        return None
+    return spread_xy(xy, n) if len(xy) >= n else None
+
+
+def spread_xy(xy, n=5, limit=6000):
+    if len(xy) > limit:
+        xy = xy[np.linspace(0, len(xy) - 1, limit).astype(int)]
     c = [xy[np.argmin(((xy - xy.mean(0)) ** 2).sum(1))]]
     while len(c) < n:
         c.append(xy[np.argmax(np.min([((xy - q) ** 2).sum(1) for q in c], axis=0))])
@@ -705,6 +791,8 @@ def squares(ground, osm, districts):
     for name, g, mine, vid, oid in todo.values():
         walk = unary_union([w for w in ground.open.near(g) + ped if w.intersects(g)])
         solid = unary_union(ground.blocks.near(g, 5) + ground.buildings.near(g, 5)).buffer(1.5)
+        if plain(name) in NO_SQUARE:
+            continue
         area = walk.intersection(g).difference(solid)
         area = area.buffer(-2.5).buffer(2.3)              # pavements under 5 m are no square
         if area.area < SQUARE_MIN_M2:
@@ -725,6 +813,56 @@ def squares(ground, osm, districts):
     return out, skipped
 
 
+def parks(ground, osm, districts):
+    """Public parks with enough ground that is open to the sky; the points stand on it."""
+    from rasterio.features import rasterize
+    from rasterio.transform import from_origin
+    if ground.cls is None:
+        raise SystemExit("parks need cls.npy: run the elevation steps first")
+    g, res = ground.grid, ground.grid["res"]
+    both = unary_union(list(districts.values()))
+    wet = [o["poly"] for o in osm if o["poly"] is not None and
+           (o["t"].get("natural") == "water" or o["t"].get("leisure") in ("pitch", "sports_centre", "swimming_pool"))]
+    wet = Tree(wet)
+    out, skipped = [], []
+    for o in osm:
+        t = o["t"]
+        if (o["poly"] is None or not o["name"] or t.get("leisure") not in ("park", "garden")
+                or t.get("access") in ("private", "no", "residents", "customers")
+                or t.get("garden:type") in ("private", "residential", "community")
+                or re.search(NO_PARK, plain(o["name"]))):
+            continue
+        area = o["poly"].intersection(both)
+        if area.area < PARK_MIN_M2:
+            continue
+        x0, y0, x1, y1 = area.bounds
+        c0, c1 = int((x0 - g["x0"]) / res), int((x1 - g["x0"]) / res) + 1
+        r0, r1 = int((g["y1"] - y1) / res), int((g["y1"] - y0) / res) + 1
+        put = dict(out_shape=(r1 - r0, c1 - c0), dtype="u1",
+                   transform=from_origin(g["x0"] + c0 * res, g["y1"] - r0 * res, res, res))
+        free = rasterize([area], **put).astype(bool) & (np.array(ground.cls[r0:r1, c0:c1]) == 0)
+        block = wet.near(area) + ground.buildings.near(area)
+        if block:
+            free &= ~rasterize(block, **put).astype(bool)
+        m2 = free.sum() * res * res
+        if m2 < PARK_MIN_M2:
+            skipped.append((o["name"], round(float(m2))))
+            continue
+        free = ndimage.binary_opening(free, np.ones((5, 5)))              # not a gap between two crowns
+        if free.sum() * res * res < PARK_MIN_M2 / 4:
+            skipped.append((o["name"], "only small gaps"))
+            continue
+        # keep off the edge where there is room: a point 1.5 m from the next tree or wall
+        deep = ndimage.distance_transform_edt(np.pad(free, 1))[1:-1, 1:-1] * res > 1.5
+        r, c = np.nonzero(deep if deep.sum() > 200 else free)
+        pts = spread_xy(np.c_[g["x0"] + (c0 + c + .5) * res, g["y1"] - (r0 + r + .5) * res])
+        a = min(districts, key=lambda k: districts[k].distance(Point(np.mean(pts, axis=0))))
+        out.append({"id": "p" + o["id"].replace("/", ""), "name": o["name"], "kind": "park", "arr": int(a[-2:]),
+                    "osm": o["id"], "hours": t.get("opening_hours"), "web": web(t), "src": "osm", "terraces": [],
+                    "pts": pts, "free": round(float(m2))})
+    return out, skipped
+
+
 # ---------------------------------------------------------------- main
 
 def web(t):
@@ -736,6 +874,20 @@ def web(t):
     return u if re.fullmatch(r"https?://[^\s\"'<>]+\.[^\s\"'<>]+", u) else None
 
 
+def same_venue(v, w):
+    d = v["main"][0]["p"].distance(w["main"][0]["p"])
+    if plain(v["name"]) == plain(w["name"]):
+        return d < 45
+
+    def at(u):
+        return {(split_address(r["addr"])[0], street_key(split_address(r["addr"])[2])) for r in u["rows"]}
+    near = min(a["p"].distance(b["p"]) for a in v["rows"] for b in w["rows"])
+    return bare(v["name"]) == bare(w["name"]) and near < 15 and bool(at(v) & at(w))
+
+
+OVERRIDES = json.loads((config.ROOT / "pipeline" / "overrides.json").read_text())
+
+
 def build():
     ground = Ground()
     districts = config.districts()
@@ -744,7 +896,17 @@ def build():
     accents = Accents([o["name"] for o in osm] + [p["typo_min"] for p, _ in ground.streets])
     rows, dropped = city_rows(unary_union(list(districts.values())))
     groups = group_rows(rows)
-    matched = match(groups, osm, sirene)
+    rules = [r | {"key": (plain(r["city"]), split_address(r["addr"])[0])} for r in OVERRIDES["city"]]
+    rule = {}
+    for gi, rs in enumerate(groups):
+        for r in rules:
+            if any((plain(q["name"]), split_address(q["addr"])[0]) == r["key"] for q in rs):
+                rule[gi] = r
+    unused = [r["city"] for r in rules if not any(r is q for q in rule.values())]
+    if unused:
+        print("overrides without a row in the city list:", unused)
+    matched, stale = match(groups, osm, sirene, {gi: r["osm"] for gi, r in rule.items() if "osm" in r})
+    stale |= {i for r in rule.values() for i in r.get("old_tenant", [])}
     stats = Counter(**dropped, city_rows=len(rows), city_groups=len(groups))
     venues, not_food, shops, moved = [], [], [], 0
 
@@ -763,12 +925,18 @@ def build():
             shops.append((s, rs))
             continue
         main = main_terrace(rs)
-        shown = o["name"] if o else display_name(rs, s, accents)
+        fix = rule.get(gi, {})
+        shown = fix.get("name") or (o["name"] if o else display_name(rs, s, accents))
+        kind = fix.get("kind") or (kind if o else OVERRIDES["kinds"].get(shown, kind))
         addr = nice_address(ground, main[0]["addr"], accents)
         key = rs[0]["siret"] or hashlib.md5(plain(rs[0]["name"] + rs[0]["addr"]).encode()).hexdigest()[:12]
         venues.append({"id": f"c{key}", "name": shown or f"{KIND_LABEL[kind]}, {addr}", "kind": kind, "addr": addr,
-                       "arr": rs[0]["arr"], "rows": rs, "main": main, "o": o, "how": how,
-                       "closed": s.get("open") == "F", "src": "both" if o else "city"})
+                       "arr": rs[0]["arr"], "rows": rs, "main": main, "o": o, "how": how, "fix": fix,
+                       "closed": s.get("open") == "F" and not fix.get("unsure"),
+                       "src": "both" if o else "city", "naf": s.get("naf"),
+                       # the company closed after the last look of the OSM community
+                       "unsure": fix.get("unsure") or bool(
+                           o and s.get("open") == "F" and (s.get("closed_on") or "") > (o["edited"] or "9"))})
 
     # two permits on the same spot: the older owner is still in the list
     tree = STRtree([v["main"][0]["p"] for v in venues])
@@ -789,8 +957,7 @@ def build():
     venues.sort(key=lambda v: v["o"] is None)
     merged = []
     for v in venues:
-        twin = next((w for w in merged if plain(w["name"]) == plain(v["name"])
-                     and w["main"][0]["p"].distance(v["main"][0]["p"]) < 45), None)
+        twin = next((w for w in merged if same_venue(w, v)), None)
         if twin:
             twin["rows"] = twin["rows"] + v["rows"]
             twin["main"] = main_terrace(twin["rows"])
@@ -799,11 +966,12 @@ def build():
             merged.append(v)
     venues = merged
 
-    used = {v["o"]["id"] for v in venues if v["o"]}
+    used = {v["o"]["id"] for v in venues if v["o"]} | stale
     no_place = []
     for o in osm:
         t = o["t"]
-        if o["id"] in used or not o["name"] or t.get("outdoor_seating") in SEATING_NO:
+        extra = OVERRIDES["osm"].get(o["id"], {})
+        if o["id"] in used or not o["name"] or (t.get("outdoor_seating") in SEATING_NO and not extra):
             continue
         if not (is_food(t) or t.get("shop") in SNACK_SHOPS or t.get("amenity") in OTHER):
             continue
@@ -816,7 +984,11 @@ def build():
         if r is None:
             no_place.append(o["name"])
             continue
-        twin = [v for v in venues if v["src"] == "city" and v["main"][0]["p"].distance(r["p"]) < 5]
+        r.update(extra.get("terrace", {}))
+        twin = [v for v in venues if v["src"] == "city" and v["main"][0]["p"].distance(r["p"]) < 5
+                and "osm" not in v.get("fix", {}) and not other_number(v["rows"], o)]
+        if len(twin) == 1 and is_food(t) and newer_tenant(twin[0]["rows"], o, sirene):
+            continue
         if len(twin) == 1 and is_food(t):                  # a city venue without a match on the same spot
             twin[0].update(o=o, how="spot", src="both", name=o["name"], kind=osm_kind(t))
             continue
@@ -830,11 +1002,13 @@ def build():
                            "main": main, "addr": nice_address(ground, main[0]["addr"], accents), "o": o,
                            "how": "name", "src": "both"})
             continue
-        addr = nice_address(ground, f"{t.get('addr:housenumber', '')} {t['addr:street']}".strip(), accents) \
-            if t.get("addr:street") else ground.street_at(r["p"])
+        street = t.get("addr:street") or t.get("contact:street")
+        number = t.get("addr:housenumber") or t.get("contact:housenumber") or ""
+        addr = nice_address(ground, f"{number} {street}".strip(), accents) if street else ground.street_at(r["p"])
         venues.append({"id": "o" + o["id"].replace("/", ""), "name": o["name"], "kind": osm_kind(t), "addr": addr,
                        "arr": arr, "rows": [r], "main": [r], "o": o, "how": "osm", "src": "osm"})
 
+    no_cafe = {v["id"] for v in venues if plain(v["name"]) in {plain(n) for n in OVERRIDES["not_also_cafe"]}}
     seen = Counter()
     out, points, steps = [], [], {}
     for v in sorted(venues, key=lambda v: v["id"]):
@@ -849,7 +1023,8 @@ def build():
                     "terraces": [{"type": r["type"], "len": round(r["len"], 1), "wid": round(r["wid"], 1),
                                   **({"season": r["season"]} if r["season"] else {})}
                                  for r in v["main"] + [r for r in v["rows"] if r not in v["main"]]],
-                    "facing": facing, "hours": t.get("opening_hours"), "osm": v["o"] and v["o"]["id"],
+                    "facing": facing, "also": ["cafe"] if also_cafe(v, t, v.get("naf")) and v["id"] not in no_cafe else None,
+                    "unsure": True if v.get("unsure") else None, "hours": t.get("opening_hours"), "osm": v["o"] and v["o"]["id"],
                     "web": web(t), "src": v["src"]})
         points.append(pts)
         stats["match_" + (v["how"] or "none")] += 1
@@ -858,6 +1033,10 @@ def build():
     for s in sorted(sq, key=lambda s: s["id"]):
         points.append(s.pop("pts"))
         s.pop("area")
+        out.append(s)
+    pk, no_park = parks(ground, osm, districts)
+    for s in sorted(pk, key=lambda s: s["id"]):
+        points.append(s.pop("pts"))
         out.append(s)
     for v, pts in zip(out, points):
         mean = np.mean(pts, axis=0)
@@ -868,25 +1047,33 @@ def build():
     st = np.array(list(steps.values()))
     print("step off the façade: none %.1f%%, up to 1 m %.1f%%, more %.1f%%, no clear place %.1f%%" % tuple(
         100 * np.mean(k) for k in (st == 0, (st > 0) & (st <= 1), st > 1, np.isnan(st))))
-    order = ("id", "name", "kind", "lat", "lon", "addr", "arr", "terraces", "facing", "hours", "osm", "web", "src")
+    order = ("id", "name", "kind", "lat", "lon", "addr", "arr", "terraces", "facing", "also", "unsure", "hours", "osm", "web",
+             "src")
     out = [{k: v[k] for k in order if v.get(k) is not None} for v in out]
-    return out, points, districts, stats, {"not_food": not_food, "squares_skipped": skipped, "no_place": no_place,
+    return out, points, districts, stats, {"not_food": not_food, "squares_skipped": skipped, "no_place": no_place, "parks_skipped": no_park,
+                                            "parks": [(s["name"], s["free"]) for s in pk],
                                             "far_steps": {k: v for k, v in steps.items() if sum(not x <= 1.5 for x in v) >= 2}}
 
 
 def main():
     venues, points, districts, stats, notes = build()
-    for v in venues:                                       # short public ids, without the company number
-        v["id"] = v["kind"][0] + hashlib.md5(v["id"].encode()).hexdigest()[:8]
+    # Short public ids, without the company number. The first letter was the kind when the venue came into the list:
+    # it stays when the kind is corrected, so that shared links keep working.
+    file = config.DOCS_DATA / "venues.json"
+    old = {v["id"][1:]: v["id"] for v in json.loads(file.read_text())["venues"]} if file.exists() else {}
+    for v in venues:
+        h = hashlib.md5(v["id"].encode()).hexdigest()[:8]
+        v["id"] = old.get(h, v["kind"][0] + h)
     areas = []
     for c, d in districts.items():
         w, s, e, n = xy_transform(TO_WGS, d).bounds
         areas.append({"id": c, "name": f"{int(c[-2:])}e", "bbox": [round(v, 5) for v in (w, s, e, n)]})
     data = {"generated": dt.date.today().isoformat(), "areas": areas, "venues": venues}
-    (config.DOCS_DATA / "venues.json").write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    file.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
     config.VENUE_POINTS.write_text(json.dumps(
         [{"id": v["id"], "points": [[round(x, 2), round(y, 2)] for x, y in p]} for v, p in zip(venues, points)]))
     print(len(venues), "venues", dict(stats))
+    print("also café", sum("also" in v for v in venues), " unsure", sum("unsure" in v for v in venues))
     for k in ("kind", "src", "arr"):
         print(k, dict(Counter(v[k] for v in venues)))
     (DIR / "notes.json").write_text(json.dumps(notes, ensure_ascii=False, indent=1))
