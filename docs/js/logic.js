@@ -79,12 +79,22 @@ export function streetIndex(venues) {
   });
   return [...m.values()];
 }
+/** Index of a place in an old or new link, or -1. The first letter of an id is the kind of source and may change, the rest stays. */
+export function findId(venues, id) {
+  if (!id) return -1;
+  const i = venues.findIndex((v) => v.id === id);
+  return i >= 0 || id.length < 6 ? i : venues.findIndex((v) => v.id.slice(1) === id.slice(1));
+}
+
+const SHORT = { st: 'saint', ste: 'sainte', av: 'avenue', ave: 'avenue', bd: 'boulevard', bld: 'boulevard', boul: 'boulevard', pl: 'place', fbg: 'faubourg', fg: 'faubourg' };
+const parts = (s) => s.replace(/\./g, ' ').split(/\s+/).filter(Boolean);
 /** exact: the words are the whole name; others: every word begins a word of the name. Streets with many places first. */
 export function findStreets(streets, words) {
-  const q = words.join(' ').replace(/^bd /, 'boulevard ').replace(/^av /, 'avenue '), exact = [], others = [];
+  const typed = parts(words.join(' ')), long = typed.map((w) => SHORT[w] || w), q = long.join(' '), exact = [], others = [];
   for (const s of streets) {
-    if (s.key === q) exact.push(s);
-    else if (q.length > 1 && q.split(' ').every((w) => ` ${s.key}`.includes(` ${w}`))) others.push(s);
+    const key = ` ${parts(s.key).map((w) => SHORT[w] || w).join(' ')}`;
+    if (key === ` ${q}`) exact.push(s); // "st" is saint, or the beginning of Stendhal
+    else if (q.length > 1 && typed.every((w, i) => key.includes(` ${w}`) || key.includes(` ${long[i]}`))) others.push(s);
   }
   return { exact, others: others.sort((a, b) => b.ids.length - a.ids.length) };
 }

@@ -3,7 +3,7 @@ import { loadModel, STEP, STEPS, SUN, SET, PARIS, MIN_ELEVATION } from './model.
 import { toParis, fromParis, addDays, isDay, hhmm, parseHhmm, dayDate, daysBetween } from './time.js';
 import { Weather, sky } from './weather.js';
 import { Hours, hoursReady, UNKNOWN, CLOSED, HOLIDAY } from './hours.js';
-import { longSunLimit, countSunny, bestStep, isLate, isGrey, GREY, kindMatches, plain, tapChoice, streetIndex, findStreets } from './logic.js';
+import { longSunLimit, countSunny, bestStep, isLate, isGrey, GREY, kindMatches, plain, tapChoice, streetIndex, findStreets, findId } from './logic.js';
 import { inArea, outline } from './area.js';
 import { TimeBar } from './timebar.js';
 import { Sheet } from './sheet.js';
@@ -379,6 +379,8 @@ function initMap() {
     unpick(); // the user moves on: the name of a street in the search box is old now
     if (ev.originalEvent && S.street) { S.street = false; clearSearch(); }
   });
+  // After a lost WebGL context the map builds its style again, but without the feature states of the markers.
+  map.on('style.load', () => { if (mapReady) { mapCodes.fill(255); selectionData(); schedule(true); } });
   // not "load": that one waits for the tiles, and a slow tile server must not hide the markers
   map.once('style.load', async () => {
     await addStateImages(map);
@@ -592,7 +594,7 @@ function readHash() {
   if (isDay(d) && d >= '2020' && d < '2041') { S.day = d; S.follow = false; S.min = tt ?? 13 * 60; }
   else if (tt != null) { S.day = today(); S.min = tt; S.follow = false; }
   else setNow();
-  return q.get('v') ? M.venues.findIndex((v) => v.id === q.get('v')) : -1;
+  return findId(M.venues, q.get('v'));
 }
 
 // ---------- search ----------

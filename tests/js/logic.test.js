@@ -2,11 +2,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Model, idHash, SUN, STEP, STEPS } from '../../docs/js/model.js';
-import { longSunLimit, countSunny, bestStep, isLate, kindMatches, plain, pause, isGrey, streetOf, streetIndex, findStreets, tapChoice } from '../../docs/js/logic.js';
+import { longSunLimit, countSunny, bestStep, isLate, kindMatches, plain, pause, isGrey, streetOf, streetIndex, findStreets, tapChoice, findId } from '../../docs/js/logic.js';
 import { hoursLines } from '../../docs/js/hours-text.js';
 import { inArea, outline } from '../../docs/js/area.js';
 import { Weather, sky } from '../../docs/js/weather.js';
-import { Hours, loadHours, isHoliday, OPEN, CLOSED, HOLIDAY } from '../../docs/js/hours.js';
+import { Hours, loadHours, isHoliday, joinRules, OPEN, CLOSED, HOLIDAY } from '../../docs/js/hours.js';
 import { verdict, weatherHtml, rowHtml, hoursText } from '../../docs/js/views.js';
 import { setLang, t, tn } from '../../docs/js/i18n.js';
 import { addDays } from '../../docs/js/time.js';
@@ -168,6 +168,38 @@ test('R2: streets from the addresses', () => {
   const f = (q) => findStreets(S, plain(q).split(' '));
   assert.deepEqual(f('Rue Oberkampf').exact[0].ids, [0, 1]); assert.equal(f('oberk').others[0].name, 'rue Oberkampf');
   assert.equal(f('bd Voltaire').exact.length, 1); assert.equal(f('kampf').others.length, 0);
+});
+test('last review: short forms of street names, old ids', () => {
+  const S = streetIndex(['3 rue Saint-Maur', '1 avenue Gambetta', '2 rue Stendhal', '5 rue du Faubourg Saint-Antoine', '9 boulevard Voltaire'].map((addr) => ({ addr })));
+  const f = (q) => findStreets(S, plain(q).split(/\s+/).filter(Boolean)), one = (q) => f(q).exact.map((x) => x.name).join();
+  assert.equal(one('av. gambetta'), 'avenue Gambetta'); assert.equal(one('Rue St Maur'), 'rue Saint-Maur'); assert.equal(one('rue St. Maur'), 'rue Saint-Maur');
+  assert.equal(one('bd. Voltaire'), 'boulevard Voltaire'); assert.equal(one('rue saint-maur'), 'rue Saint-Maur');
+  assert.deepEqual(f('rue st').others.map((x) => x.name), ['rue Saint-Maur', 'rue Stendhal', 'rue du Faubourg Saint-Antoine']);
+  assert.equal(f('.').others.length + f('.').exact.length, 0);
+  const V = [{ id: 'r12345678' }, { id: 'cabcdef01' }];
+  assert.deepEqual(['r12345678', 'c12345678', 'babcdef01', 'zzz', '', null].map((x) => findId(V, x)), [0, 0, 1, -1, -1, -1]);
+});
+test('last review: the morning of a holiday does not promise an opening time', async () => {
+  await loadHours();
+  const h = new Hours([{ kind: 'bar', hours: 'Mo-Su 17:00-23:00' }, { kind: 'bar', hours: 'Mo-Su 17:00-23:00; PH 18:00-22:00' }]);
+  for (const day of ['2026-12-25', '2027-01-01']) {
+    h.setDay(day);
+    assert.equal(hoursText(h, h.v[0], 0, 102), 'Feiertag, Zeiten unsicher');
+    assert.equal(hoursText(h, h.v[0], 0, 280), 'geschlossen');
+    assert.equal(hoursText(h, h.v[1], 1, 102), 'geschlossen, öffnet um 18:00');
+  }
+  h.setDay('2026-12-28'); assert.equal(hoursText(h, h.v[0], 0, 102), 'geschlossen, öffnet um 17:00');
+});
+test('last review: the rule of the next day does not cut the hours after midnight', async () => {
+  await loadHours();
+  assert.equal(joinRules('Tu-Th 18:00-02:00; Fr,Sa 18:00-04:00; Su 10:00-12:00,14:00-18:00'), 'Tu-Th 18:00-02:00, Fr,Sa 18:00-04:00, Su 10:00-12:00,14:00-18:00');
+  for (const x of ['Mo-Fr 18:00-02:00; Fr 18:00-04:00', 'Mo-Sa 18:00-02:00; Su off', 'Mo-Sa 18:00-02:00; PH,Su 10:00-12:00', '10:00-20:00; Su 10:00-12:00', 'Sa-Mo 18:00-02:00; Su 10:00-12:00',
+    'May-Aug: Mo-Fr 08:00-21:30; Sa-Su 09:00-21:30', 'Mo-Fr 08:00-19:00; Dec 25 off', 'Mo-Fr "x"; Sa 10:00-12:00', '24/7', 'Mo-Fr 10:00+; Sa 10:00-12:00']) assert.equal(joinRules(x), x);
+  assert.equal(joinRules('Mo 10:00-12:00; Tu 10:00-12:00; Mo 14:00-16:00'), 'Mo 10:00-12:00, Tu 10:00-12:00; Mo 14:00-16:00');
+  const h = new Hours([{ kind: 'bar', hours: 'Tu-Th 18:00-02:00; Fr,Sa 18:00-04:00; Su 18:00-23:00' }]);
+  h.setDay('2026-12-17'); assert.equal(hoursText(h, h.v[0], 0, 276), 'geöffnet bis 02:00'); // Thursday 23:00
+  h.setDay('2026-12-18'); assert.equal(h.at(0, 12), OPEN); assert.equal(h.at(0, 30), CLOSED);
+  h.setDay('2026-12-20'); assert.equal(h.at(0, 40), OPEN); assert.equal(h.at(0, 60), CLOSED);
 });
 test('R2: which place does a finger mean', () => {
   assert.deepEqual(tapChoice([{ i: 1, d: 3 }, { i: 2, d: 18 }]), [1]);

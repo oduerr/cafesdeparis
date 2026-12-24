@@ -29,6 +29,31 @@ export function isHoliday(day) {
   return [1, 39, 50].some((x) => addDays(easter, x) === day);
 }
 
+const DAY = 'Mo Tu We Th Fr Sa Su'.split(' ');
+const SIMPLE = /^\s*(?=[MTWFS][a-z].*\d:\d)(?:[\s,-]|Mo|Tu|We|Th|Fr|Sa|Su|\d\d?:\d\d)+$/;
+function daysOf(rule) {
+  const out = new Set();
+  for (const [, a, b] of rule.matchAll(/([MTWFS][a-z])(?:\s*-\s*([MTWFS][a-z]))?/g))
+    for (let d = DAY.indexOf(a), e = DAY.indexOf(b || a); ; d = (d + 1) % 7) { out.add(d); if (d === e) break; }
+  return out;
+}
+/**
+ * "Tu-Th 18:00-02:00; Fr 18:00-04:00": after ";" the Friday rule replaces ALL of Friday, also the hours after
+ * midnight that belong to Thursday. After "," it is added. That is only the same for rules of weekdays with
+ * times that have no day in common with any rule before; "off", holidays, months and the rest keep their ";".
+ */
+export function joinRules(text) {
+  const rules = text.split(';');
+  let out = rules[0], seen = SIMPLE.test(rules[0]) ? daysOf(rules[0]) : null;
+  for (const r of rules.slice(1)) {
+    const days = SIMPLE.test(r) ? daysOf(r) : null;
+    const add = seen && days && ![...days].some((d) => seen.has(d));
+    out += (add ? ',' : ';') + r;
+    seen = add ? new Set([...seen, ...days]) : null;
+  }
+  return out;
+}
+
 const MONTH = /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/;
 const local = (day) => { const [y, m, d] = day.split('-').map(Number); return new Date(y, m - 1, d); };
 
@@ -64,7 +89,7 @@ export class Hours {
       if (!OH) return null;
       let o = this.parsed[i];
       if (o === undefined) {
-        try { o = new OH(v.hours, PLACE, { locale: 'en' }); } catch { o = null; }
+        try { o = new OH(joinRules(v.hours), PLACE, { locale: 'en' }); } catch { o = null; }
         this.parsed[i] = o;
       }
       if (o) try { this.fill(r, T, i, o, day); } catch { r.fill(UNKNOWN); }

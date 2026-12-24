@@ -25,6 +25,7 @@ export function hoursText(H, v, i, k) {
   if (s === UNKNOWN) return t('unknown');
   if (s === HOLIDAY) return t('holiday');
   const e = H.until(i, k);
+  if (s === CLOSED && e < 1440 && H.at(i, e / STEP) === HOLIDAY) return t('holiday'); // whether it opens at all is not known
   if (s === CLOSED) return e >= 1440 || H.at(i, e / STEP) === UNKNOWN ? t('closed') : `${t('closed')}, ${t('opensAt', { t: clock(e) })}`;
   if (e < 1440) return t('openUntil', { t: clock(e) });
   const m = H.pastMidnight(i); // 1440: closes at 24:00

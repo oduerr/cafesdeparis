@@ -94,6 +94,8 @@ export class ShadowLayer {
     this._beforeId = beforeId;
     this._loadMeta();
     document.addEventListener('visibilitychange', this._onVisibility);
+    this._onOnline ||= () => this._online();
+    addEventListener('online', this._onOnline);
     // style.load also comes after setStyle() and after a restored WebGL context;
     // MapLibre drops custom layers in both cases, so the layer adds itself again.
     map.on('style.load', this._onStyle);
@@ -142,6 +144,7 @@ export class ShadowLayer {
     clearTimeout(this._retryTimer);
     clearTimeout(this._sleepTimer);
     document.removeEventListener('visibilitychange', this._onVisibility);
+    removeEventListener('online', this._onOnline);
     if (map) {
       map.off('style.load', this._onStyle);
       if (map.style && map.getLayer(this.id)) map.removeLayer(this.id); // calls onRemove
@@ -236,9 +239,42 @@ export class ShadowLayer {
     this._workers = Array.from({ length: this._smallScreen() ? 1 : 2 }, () => {
       const w = new Worker(url);
       w.onmessage = (e) => this._onTile(e.data);
-      w.onerror = (e) => console.error('ShadowLayer worker:', e.message);
+      w.onerror = (e) => this._workerFailed(w, e);
       return w;
     });
+  }
+
+  /** The script of the worker did not load (no connection), or it crashed: its tiles come later with a new worker. */
+  _workerFailed(w, e) {
+    if (!this._workers || !this._workers.includes(w)) return;
+    console.warn('ShadowLayer: worker failed, will try again:', e.message || 'not loaded');
+    const lost = [...this._jobs.values()].map((job) => this._tiles.get(job.key)).filter((tile) => tile && tile.status === 'loading');
+    this._stopWorkers();
+    for (const tile of lost) this._fail(tile, false);
+    this._repaint();
+  }
+
+  /** 2 s, 4 s … 60 s until the next try; only a tile that does not exist is given up. */
+  _fail(tile, missing) {
+    tile.tries++;
+    this.stats.tilesFailed++;
+    tile.status = 'failed';
+    tile.retryAt = missing ? Infinity : performance.now() + Math.min(60000, 1000 * 2 ** tile.tries);
+    this._planRetry();
+  }
+
+  _planRetry() {
+    clearTimeout(this._retryTimer);
+    let next = Infinity;
+    for (const tile of this._tiles.values()) if (tile.status === 'failed') next = Math.min(next, tile.retryAt);
+    if (next < Infinity) this._retryTimer = setTimeout(() => { this._repaint(); this._retryTimer = setTimeout(() => this._planRetry(), 1000); }, Math.max(0, next - performance.now()) + 50);
+  }
+
+  /** The connection is back: do not wait for the pauses. */
+  _online() {
+    for (const tile of this._tiles.values()) if (tile.status === 'failed' && tile.retryAt < Infinity) { tile.tries = 0; tile.retryAt = 0; }
+    if (!this._meta) { clearTimeout(this._metaTimer); this._metaTries = 0; this._loadMeta(); }
+    this._repaint();
   }
 
   _stopWorkers() {
@@ -263,14 +299,8 @@ export class ShadowLayer {
       this.stats.tilesLoaded++;
     } else {
       this._recycle(msg.buffer);
-      tile.tries++;
-      this.stats.tilesFailed++;
-      tile.status = 'failed';
-      tile.retryAt = msg.missing || tile.tries > 4 ? Infinity : performance.now() + 1000 * 2 ** tile.tries;
-      if (tile.retryAt < Infinity) {
-        clearTimeout(this._retryTimer);
-        this._retryTimer = setTimeout(() => this._repaint(), 1000 * 2 ** tile.tries + 50);
-      } else console.warn(`ShadowLayer: tile ${job.key} not available: ${msg.error}`);
+      this._fail(tile, msg.missing);
+      if (msg.missing) console.warn(`ShadowLayer: tile ${job.key} not available: ${msg.error}`);
     }
     this._pump();
     this._repaint();

@@ -24,8 +24,15 @@ OUT.mkdir(parents=True, exist_ok=True)
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
+    down = False  # the server answers 503 for the height tiles
+
     def log_message(self, *_):
         pass
+
+    def do_GET(self):
+        if Quiet.down and self.path.split("?")[0].endswith(".png") and "/tiles/" in self.path:
+            return self.send_error(503)
+        super().do_GET()
 
 
 http.server.ThreadingHTTPServer.handle_error = lambda *_: None  # a page closed early
@@ -382,6 +389,44 @@ def usertest(b):
     ok("no console errors (user test)", not p.errs, p.errs[:3])
 
 
+def last_review(b):
+    """Bugs of the last code review."""
+    day = "#d=2026-06-15&t=17:00"
+    ready = "window.__shadow && __shadow.stats.ready"
+    # 1 lost WebGL context
+    p = page(b, hash_=day); p.wait_for_function(ready)
+    states = "(() => { const c={}; for (let i=0;i<__app.M.n;i++) { const x=__app.map.getFeatureState({source:'places',id:i}).c; c[x]=(c[x]||0)+1 } return c })()"
+    suns = "__app.map.queryRenderedFeatures({layers:['st3']}).length"
+    a, n = p.evaluate(states), p.evaluate(suns); p.screenshot(path=OUT / "before.png")
+    p.evaluate("""async () => { const e=__app.map.painter.context.gl.getExtension('WEBGL_lose_context'); e.loseContext(); await new Promise(r=>setTimeout(r,500)); e.restoreContext(); await new Promise(r=>setTimeout(r,2500)) }""")
+    p.wait_for_function(ready); p.wait_for_timeout(800)
+    ok("L1 markers after a lost WebGL context", p.evaluate(states) == a and p.evaluate(suns) == n > 0, f"{a}, {n} -> {p.evaluate(states)}, {p.evaluate(suns)}"); p.screenshot(path=OUT / "after.png")
+    # 2 the script of the worker does not load at first
+    p = page(b, hash_=day, init="const W=Worker; window.__w=0; window.Worker=class extends W { constructor(u,o){ super(/shadow-worker/.test(u)&&window.__w++<1?u+'.gone':u,o) } }")
+    p.wait_for_function(ready, timeout=15000)
+    ok("L2 shadows after a worker that did not load", p.evaluate("__w") >= 2 and p.evaluate("__shadow.stats.tilesLoaded") > 0, f"{p.evaluate('__w')} workers")
+    # 5 long time offline
+    Quiet.down = True
+    p = page(b, hash_=day); p.wait_for_timeout(1500)
+    st = "[...__shadow._tiles.values()].filter(t=>t.status==='failed').map(t=>[t.tries,t.retryAt-performance.now()])"
+    failed = p.evaluate(st)
+    p.evaluate("(() => { for (const t of __shadow._tiles.values()) if (t.status==='failed') { t.tries=8; __shadow._fail(t,false) } })()")
+    late = p.evaluate(st)
+    ok("L5 a tile is never given up", failed and all(0 < x[1] <= 60001 for x in late) and not p.evaluate(ready), f"{len(failed)} failed, next try in {late[0][1] / 1000:.0f} s" if late else failed)
+    Quiet.down = False
+    p.evaluate("dispatchEvent(new Event('online'))"); p.wait_for_function(ready, timeout=8000)
+    ok("L5 'online' loads them at once", p.evaluate("__shadow.stats.tilesLoaded") > 0)
+    # 3 tomorrow morning, 6 links and streets
+    p = page(b, hash_="#d=2026-12-25&t=08:30"); p.wait_for_function("__app.H.done===__app.M.n"); p.wait_for_timeout(400)
+    t = p.inner_text("#list"); ok("L3 holiday morning", "Feiertag" in t, t.split("\n")[:6])
+    i = p.evaluate("__app.M.venues[7].id")
+    p = page(b, hash_=f"#v=x{i[1:]}&d=2026-12-26&t=12:00"); ok("L6 link with an old id", p.evaluate("__app.S.sel") == 7)
+    p.click("#back"); p.wait_for_timeout(300)
+    for q, name in (("av. gambetta", "Avenue Gambetta"), ("rue st maur", "Rue Saint-Maur")):
+        p.fill("#q", q); ok(f"L6 {q}", name in p.inner_text("#hit0"), p.inner_text("#hit0").replace("\n", " | "))
+    ok("no console errors (last review)", not p.errs, p.errs[:3])
+
+
 def speed(b):
     for thr in (1, 4):
         p = page(b, hash_="#d=2026-06-15&t=12:00")
@@ -397,7 +442,7 @@ def speed(b):
     print("day table:", p.evaluate("(()=>{const t=performance.now();__app.M.day('2027-05-05');return performance.now()-t})()"), "ms; data ready, map ready:", p.evaluate("['data-ready','map-ready'].map(n=>Math.round(performance.getEntriesByName(n)[0].startTime))"), "ms")
 
 
-GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, speed)
+GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, speed)
 todo = ARGS[1:]
 if not todo:
     run = lambda g: subprocess.Popen([sys.executable, __file__, str(OUT / g), "--browser", BROWSER, g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
