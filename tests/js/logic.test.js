@@ -2,7 +2,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Model, idHash, SUN, STEP, STEPS } from '../../docs/js/model.js';
-import { longSunLimit, countSunny, bestStep, isLate, kindMatches, plain, pause } from '../../docs/js/logic.js';
+import { longSunLimit, countSunny, bestStep, isLate, kindMatches, plain, pause, isGrey, streetOf, streetIndex, findStreets, tapChoice } from '../../docs/js/logic.js';
+import { hoursLines } from '../../docs/js/hours-text.js';
+import { inArea, outline } from '../../docs/js/area.js';
 import { Weather, sky } from '../../docs/js/weather.js';
 import { Hours, loadHours, isHoliday, OPEN, CLOSED, HOLIDAY } from '../../docs/js/hours.js';
 import { verdict, weatherHtml, rowHtml, hoursText } from '../../docs/js/views.js';
@@ -42,8 +44,10 @@ test('4: "1 h of sun" and the opening filter change the bars and the best time',
   const any = countSunny(D, { use: all }), long = countSunny(D, { use: all, long: true });
   const x = D.periods(0)[0].from / STEP + 1;
   assert.equal(any[x], 1); assert.equal(long[x], 0);
-  const shut = new Uint8Array(STEPS);
-  assert.equal(bestStep(D, countSunny(D, { use: all, open: () => shut }), D.k0, () => null), -1);
+  const shut = new Uint8Array(STEPS).fill(CLOSED);
+  assert.equal(bestStep(D, countSunny(D, { use: all, hours: () => shut }), D.k0, () => null), -1);
+  assert.deepEqual(countSunny(D, { use: all, hours: () => new Uint8Array(STEPS) }), any); // unknown hours count
+  assert.deepEqual(countSunny(D, { use: all, hours: () => null }), any);
 });
 
 test('5: no sunshine at night, a clear night is "klar"', () => {
@@ -78,11 +82,12 @@ test('6: public holidays', async () => {
 
 test('7: 24:00 is not "after midnight"', async () => {
   await loadHours();
-  const h = new Hours(['Mo-Su 10:00-24:00', 'Mo-Su 10:00-00:00', 'Mo-Su 10:00-02:00', '24/7'].map((hours) => ({ kind: 'bar', hours })));
+  const h = new Hours(['Mo-Su 10:00-24:00', 'Mo-Su 10:00-00:00', 'Mo-Su 10:00-02:00', '24/7', 'Mo-Su 00:00-02:30, 07:00-23:59'].map((hours) => ({ kind: 'bar', hours })));
   h.setDay('2026-12-28');
   const s = (i) => hoursText(h, h.v[i], i, 264);
   assert.equal(s(0), 'geöffnet bis 24:00'); assert.equal(s(1), 'geöffnet bis 24:00');
-  assert.equal(s(2), 'geöffnet bis nach Mitternacht'); assert.equal(s(3), 'geöffnet bis nach Mitternacht');
+  assert.equal(s(2), 'geöffnet bis 02:00'); assert.equal(s(3), 'durchgehend geöffnet');
+  assert.equal(s(4), 'geöffnet bis 02:30');
 });
 
 test('10: a closed gap is not the end of the sun', () => {
@@ -107,7 +112,7 @@ test('11: no better time when no sun is left', () => {
 
 test('9, 17, 19: pauses, singular, search text', () => {
   assert.deepEqual([1, 2, 3, 5, 6, 40].map((n) => pause(n) / 60000), [1, 2, 4, 16, 30, 30]);
-  assert.equal(tn('best', 1, { time: '10:00' }), 'Um 10:00: 1 Ort');
+  assert.equal(tn('best', 1, { time: '10:00' }), '1 Ort um\u00a010:00\u00a0Uhr');
   assert.equal(plain('L’ŒUF de Sœur-Cœur'), 'l oeuf de soeur coeur');
   assert.equal(plain('Œuf'), plain('oeuf'));
 });
@@ -130,4 +135,49 @@ test('kind filter: second kinds, pubs, missing field', () => {
   const f = (v, ...k) => kindMatches(v, new Set(k));
   assert.ok(f({ kind: 'restaurant', also: ['cafe'] }, 'cafe') && f({ kind: 'restaurant', also: ['cafe'] }, 'restaurant'));
   assert.ok(!f({ kind: 'restaurant' }, 'cafe') && f({ kind: 'pub' }, 'bar') && f({ kind: 'park' }) && f({ kind: 'park' }, 'park', 'bar'));
+});
+
+// ---------- user test of 24 December 2026 (revision 2) ----------
+test('R2: a sunny place under grey sky does not promise sun', () => {
+  const m = make([{ from: 100, to: 260 }]), D = m.day('2026-06-28'), k = 150, yes = () => true, no = () => false;
+  assert.match(verdict(D, 0, k, true, yes), /^Ohne Schatten bis \d\d:\d\d, aber wohl bewölkt$/);
+  assert.match(verdict(D, 0, k, true, no), /^In der Sonne bis/);
+  const row = (g) => rowHtml(m.venues[0], 0, D, k, { at: () => 0 }, null, k, g);
+  assert.match(row(yes), /wohl bewölkt/); assert.match(row(yes), /#8d9cc8/); assert.doesNotMatch(row(yes), /ffc91f/);
+  assert.match(row(no), /noch/);
+  assert.match(rowHtml(m.venues[0], 0, D, k, { at: () => CLOSED, until: () => 1440 }, null), /class="row closed"/);
+  assert.ok(isGrey({ sun: 0.1 }) && !isGrey({ sun: 0.5 }) && !isGrey({ sun: 0, night: true }) && !isGrey(null));
+});
+test('R2: best time only inside the given window', () => {
+  const m = make([{ from: 140, to: 170 }]), D = m.day('2026-12-28'), c = countSunny(D, { use: all }), a = D.periods(0)[0].from / STEP;
+  assert.equal(bestStep(D, c, D.k0, () => null, a - 1), -1);
+  assert.ok(bestStep(D, c, D.k0, () => null, a + 2) >= a);
+});
+test('R2: opening hours in words', () => {
+  assert.deepEqual(hoursLines('Mo-Th 16:00-02:00; Fr,Sa 16:30-26:00; Su off', 'de'), ['Mo–Do 16–2\u00a0Uhr', 'Fr, Sa 16:30–2\u00a0Uhr', 'So geschlossen']);
+  assert.deepEqual(hoursLines('Mo-Th 16:00-02:00', 'fr'), ['lun.–jeu. 16\u00a0h–2\u00a0h']);
+  assert.deepEqual(hoursLines('Mo-Su 12:00-14:30,19:00-23:59', 'en'), ['daily 12:00–14:30, 19:00–24:00']);
+  assert.deepEqual(hoursLines('Mo-Sa 08:00-24:00, Su 09:00-23:00', 'de'), ['Mo–Sa 8–24\u00a0Uhr', 'So 9–23\u00a0Uhr']);
+  for (const x of ['"Ouverture prochainement"', 'Tu-Sa', 'sunrise-sunset', 'May-Aug: Mo-Fr 08:00-21:30', '11h30 - 00h', 'Sa (shabbat+00:45)-23:00', '', null]) assert.equal(hoursLines(x, 'de'), null, x);
+});
+test('R2: streets from the addresses', () => {
+  assert.equal(streetOf('61V Place de la Réunion'), 'place de la Réunion'); assert.equal(streetOf('12 bis rue Oberkampf'), 'rue Oberkampf');
+  assert.equal(streetOf('boulevard de Charonne'), 'boulevard de Charonne'); assert.equal(streetOf(undefined), '');
+  const S = streetIndex([{ addr: '3 rue Oberkampf' }, { addr: '10 Rue Oberkampf' }, { addr: '1 boulevard Voltaire' }, {}]);
+  assert.equal(S.length, 2);
+  const f = (q) => findStreets(S, plain(q).split(' '));
+  assert.deepEqual(f('Rue Oberkampf').exact[0].ids, [0, 1]); assert.equal(f('oberk').others[0].name, 'rue Oberkampf');
+  assert.equal(f('bd Voltaire').exact.length, 1); assert.equal(f('kampf').others.length, 0);
+});
+test('R2: which place does a finger mean', () => {
+  assert.deepEqual(tapChoice([{ i: 1, d: 3 }, { i: 2, d: 18 }]), [1]);
+  assert.deepEqual(tapChoice([{ i: 1, d: 9 }, { i: 2, d: 7 }, { i: 3, d: 30 }]), [2, 1]);
+  assert.deepEqual(tapChoice([]), []);
+});
+test('R2: area with data', () => {
+  const A = [{ bbox: [0, 0, 2, 2] }, { bbox: [1, 1, 3, 3] }];
+  assert.ok(inArea(A, 0.5, 0.5) && inArea(A, 2.5, 2.5) && !inArea(A, 2.5, 0.5) && inArea([], 9, 9));
+  assert.ok(!inArea([{ bbox: [0, 0, 2, 2], ring: [[0, 0], [2, 0], [0, 2]] }], 1.5, 1.5));
+  const len = outline(A).geometry.coordinates.reduce((s, [a, b]) => s + Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]), 0);
+  assert.equal(len, 12); // the outline of both together, without the lines inside
 });

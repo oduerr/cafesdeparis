@@ -5,9 +5,11 @@ const rays = Array.from({ length: 16 }, (_, i) => {
   return `${(12 + r * Math.sin(a)).toFixed(2)},${(12 - r * Math.cos(a)).toFixed(2)}`;
 }).join(' ');
 
-export const STATE_NAMES = ['shade', 'partial', 'tree', 'sun', 'set'];
+export const STATE_NAMES = ['shade', 'partial', 'tree', 'sun', 'set', 'grey'];
+export const GREY_SUN = 5; // free of shade, but clouds are expected
 const shapes = {
   sun: `<polygon points="${rays}" fill="#ffc91f" stroke="${INK}" stroke-width="1.5" stroke-linejoin="round"/><circle cx="12" cy="12" r="3.6" fill="#fff3b8"/>`,
+  grey: `<polygon points="${rays}" fill="#eef0f6" stroke="#5a678f" stroke-width="1.5" stroke-linejoin="round"/><path d="M8.6 15a2.3 2.3 0 0 1 0-4.6 3.6 3.6 0 0 1 6.8-.2A2.5 2.5 0 0 1 15.3 15z" fill="#8d9cc8"/>`,
   partial: `<circle cx="12" cy="12" r="8" fill="#6f83bd"/><path d="M12 4a8 8 0 0 0 0 16z" fill="#ffc91f"/><circle cx="12" cy="12" r="8" fill="none" stroke="${INK}" stroke-width="1.5"/><path d="M12 4v16" stroke="${INK}" stroke-width="1.5"/>`,
   tree: `<circle cx="12" cy="12" r="8" fill="#e6efb0" stroke="#1f5b42" stroke-width="1.5"/><path d="M8 15.5C7.6 10.5 11 8 16 8c.3 5-2.6 8.2-8 7.5zM8 15.5l4.5-4" fill="#2f7a57" stroke="#1f5b42" stroke-width="1" stroke-linecap="round"/>`,
   shade: '<circle cx="12" cy="12" r="6.5" fill="#5b6fae" stroke="#fff" stroke-width="1.8"/>',

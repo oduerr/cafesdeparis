@@ -43,7 +43,7 @@ export class Hours {
   table(day) {
     let x = this.tables.get(day);
     if (!x) {
-      x = { rows: new Array(this.v.length), over: new Uint8Array(this.v.length), done: 0 };
+      x = { rows: new Array(this.v.length), over: new Int16Array(this.v.length), done: 0 };
       this.tables.set(day, x);
       if (this.tables.size > 4) for (const k of this.tables.keys()) if (k !== this.day && k !== day) { this.tables.delete(k); break; }
     }
@@ -79,15 +79,18 @@ export class Hours {
     const use = ph && day.endsWith('-01-01') && !MONTH.test(text) ? addDays(day, -7) : day;
     const a = local(use), b = local(addDays(use, 1));
     const unsure = !ph && isHoliday(day), unsureNight = !ph && isHoliday(addDays(day, -1));
+    const end = (to) => (to - b >= 14 * 3600000 ? -1 : 1440 + to.getHours() * 60 + to.getMinutes());
     r.fill(CLOSED);
-    // One hour more on the right shows whether a place stays open after midnight,
+    // 14 hours more on the right show when a place closes after midnight,
     // one day more on the left shows to which day the hours after midnight belong.
-    for (const [from, to, unknown] of o.getOpenIntervals(local(addDays(use, -1)), new Date(b.getFullYear(), b.getMonth(), b.getDate(), 1))) {
-      if (to <= a || from >= b) continue;
+    for (const [from, to, unknown] of o.getOpenIntervals(local(addDays(use, -1)), new Date(b.getFullYear(), b.getMonth(), b.getDate(), 14))) {
+      if (to <= a) continue;
+      if (from - b === 0 && r[STEPS - 1] === OPEN) T.over[i] ||= end(to); // "00:00-02:00, 07:00-23:59"
+      if (from >= b) continue;
       const k = (t) => (t >= b ? STEPS : t <= a ? 0 : Math.round((t.getHours() * 60 + t.getMinutes()) / STEP));
       const night = from < a && to - a < 12 * 3600000;
       r.fill(unknown ? UNKNOWN : (night ? unsureNight : unsure) ? HOLIDAY : OPEN, k(from), k(to));
-      if (to > b) T.over[i] = 1;
+      if (to > b) T.over[i] = end(to);
     }
   }
 
@@ -101,7 +104,8 @@ export class Hours {
     while (e < STEPS && r[e] === r[k]) e++;
     return e * STEP;
   }
-  pastMidnight(i) { this.row(i); return !!this.table(this.day).over[i]; }
+  /** Closing time after midnight in minutes (1560 = 02:00), 1440 = at midnight, -1 = stays open. */
+  pastMidnight(i) { this.row(i); return this.table(this.day).over[i] || 1440; }
 
   /** Works through all places in small pieces, so that the page stays fluid. */
   async prepare() {

@@ -3,11 +3,12 @@ import { loadModel, STEP, STEPS, SUN, SET, PARIS, MIN_ELEVATION } from './model.
 import { toParis, fromParis, addDays, isDay, hhmm, parseHhmm, dayDate, daysBetween } from './time.js';
 import { Weather, sky } from './weather.js';
 import { Hours, hoursReady, UNKNOWN, CLOSED, HOLIDAY } from './hours.js';
-import { longSunLimit, countSunny, bestStep, isLate, kindMatches, plain } from './logic.js';
+import { longSunLimit, countSunny, bestStep, isLate, isGrey, GREY, kindMatches, plain, tapChoice, streetIndex, findStreets } from './logic.js';
+import { inArea, outline } from './area.js';
 import { TimeBar } from './timebar.js';
 import { Sheet } from './sheet.js';
 import { basemapStyle, setDusk, SHADOWS_BEFORE } from './basemap.js';
-import { addStateImages, stateSvg, SKY } from './icons.js';
+import { addStateImages, stateSvg, SKY, GREY_SUN } from './icons.js';
 import { PLACES } from './places.js';
 import { setLang, detectLang, getLang } from './i18n.js';
 import * as V from './views.js';
@@ -27,6 +28,8 @@ const S = {
   sel: -1,                              // index of the open place
   kinds: new Set(), open: false, long: false,
   ref: null,                            // {lon, lat, name, me}: distances are measured from here
+  mid: null,                            // {lon, lat}: middle of the visible map
+  street: false,                        // the search box shows the name of a street
   shown: 30, shadows: store.get('shadows') !== '0',
 };
 let M, D, H, map, bar, sheet, shadow = null;
@@ -86,8 +89,7 @@ const filtered = () => S.kinds.size || S.open || S.long;
 
 /** Number of sunny places in the view for each step of the day, with all filters. */
 function countOf(day, out) {
-  const pass = (i) => { const r = H.row(i, day.day); return r && r.map((x) => (x === CLOSED ? 0 : 1)); };
-  return countSunny(day, { use: (i) => inView[i] && kindOk(i), open: S.open ? pass : null, long: S.long, out });
+  return countSunny(day, { use: (i) => inView[i] && kindOk(i), hours: (i) => H.row(i, day.day), long: S.long, out });
 }
 let nextBest = null; // the best time tomorrow; computed when it is needed
 function countDay() {
@@ -97,6 +99,8 @@ function countDay() {
   bar.max = m;
   nextBest = null;
 }
+/** Clouds expected at step k of a day. */
+const grey = (day, k) => (day === D ? k >= D.k0 && k <= D.k1 && bar.cloud[k] < GREY : isGrey(wx.at(fromParis(day.day, k * STEP), day.el[k])));
 const sunshine = (day) => (k) => wx.at(fromParis(day.day, k * STEP), day.el[k])?.sun;
 function bestOf(T) {
   const c = countOf(T);
@@ -127,7 +131,8 @@ function ranked(k, D, kh, late) {
       if (code !== SET) s = Math.max(s, code * 60); // partial 60, trees 120
     }
     const h = H.at(i, kh);
-    if (h === CLOSED) s -= 420; else if (h === UNKNOWN || h === HOLIDAY) s -= S.open ? 450 : 40; // with the filter after the certain ones
+    if (h === CLOSED) s -= late ? 420 : 3000; // closed places come last
+    else if (h === UNKNOWN || h === HOLIDAY) s -= S.open ? 450 : 40; // with the filter after the certain ones
     if (V.outOfSeason(v, S.day)) s -= 500;
     if (v.unsure) s -= 80;
     if (S.ref) s -= Math.min(450, dist(v) * 0.12); // 1 minute of walking costs about 10 minutes of sun
@@ -136,44 +141,59 @@ function ranked(k, D, kh, late) {
   return out.sort((a, b) => b[0] - a[0]);
 }
 
+const HOURS_2 = 120 / STEP;
+/** The nearest open place in the sun at step k, seen from the user or from the middle of the map; i = -1 when there is none. */
+function nearestSunny(k) {
+  const from = S.ref || S.mid;
+  let i = -1, d = 1e9;
+  for (let j = 0; from && j < M.n; j++) {
+    const v = M.venues[j];
+    if (D.code(j, k) !== SUN || !matches(j, k) || !longEnough(j, k) || H.at(j, k) === CLOSED || v.unsure || V.outOfSeason(v, S.day)) continue;
+    const x = Math.hypot((v.lat - from.lat) * mLat, (v.lon - from.lon) * mLon);
+    if (x < d) { d = x; i = j; }
+  }
+  return { i, d };
+}
 function headHtml(k) {
-  const night = D.el[k] < MIN_ELEVATION;
-  let n = 0, all = 0, off = 0;
+  const night = D.el[k] < MIN_ELEVATION, cloudy = grey(D, k);
+  let n = 0, all = 0, off = 0, shut = 0;
   for (let i = 0; i < M.n; i++) {
     if (!inView[i] || !matches(i, k) || !longEnough(i, k)) continue;
     all++;
-    if (D.code(i, k) === SUN) { n++; if (V.outOfSeason(M.venues[i], S.day)) off++; }
+    if (D.code(i, k) !== SUN) continue;
+    if (H.at(i, k) === CLOSED) shut++;
+    else { n++; if (V.outOfSeason(M.venues[i], S.day)) off++; }
+  }
+  const html = (big, sub, cta) => `<p class="big" tabindex="-1">${esc(big)}</p>${sub ? `<p class="sub">${esc(V.cap(sub))}</p>` : ''}${cta ? `<div class="ctas">${cta}</div>` : ''}`;
+  if (!all && !filtered() && S.mid) { // no data is not the same as shade
+    const here = inArea(M.areas || [], S.mid.lon, S.mid.lat);
+    return html(t(here ? 'noneHere' : 'noData'), here ? '' : t('noDataSub', { a: V.districts(M.areas.map((a) => a.name)) }), `<button class="cta plain" type="button" data-all><span>${t('toArea')}</span></button>`);
   }
   const w = wx.at(fromParis(S.day, S.min), D.el[k]);
-  const grey = w && w.sun < 0.2;
   let big, sub;
   if (night) {
     big = t('night');
-    sub = `${t('nightSub', { rise: hhmm(D.rise), set: hhmm(D.set) })}.`;
+    sub = t('nightSub', { rise: V.clock(D.rise), set: V.clock(D.set) });
   } else {
-    big = tn(grey ? 'cloudedN' : S.follow ? 'nSun' : 'nSunThen', n);
-    sub = [t('ofView', { m: V.num(all) }), off ? tn('offSeasonN', off) : ''].filter(Boolean).join(', ') + '.';
-    if (grey) sub = `${V.cap(t(`sky.${sky(w)}`))}, ${V.temp(w.temp)}. ${t('wxGrey')} ${V.cap(sub)}`;
-    else if (n * 20 < all && D.maxElevation < 25) sub += ` ${t('lowSun', { deg: V.deg(D.maxElevation) })}`;
-    sub = V.cap(sub);
+    big = tn(cloudy ? 'cloudedN' : S.follow ? 'nSun' : 'nSunThen', n);
+    if (cloudy && w) sub = t('butGrey', { sky: `${t(`sky.${sky(w)}`)}, ${V.temp(w.temp)}` });
+    else sub = [shut ? tn(n ? 'closedN' : 'closedOnly', shut) : '', off ? tn('offSeasonN', off) : ''].filter(Boolean).join(', ')
+      || (n * 20 < all && D.maxElevation < 25 ? t('lowSun') : tn('allN', all));
   }
-  // offer a better time: later today, else any time of the day, else tomorrow
-  const isToday = S.day === today();
-  const from = isToday ? Math.max(D.k0, Math.ceil(toParis(Date.now()).min / STEP)) : D.k0;
+  // What helps now? The nearest place in the sun, a better time within two hours, else the next day.
+  const isToday = S.day === today(), nowStep = isToday ? Math.ceil(toParis(Date.now()).min / STEP) : 0;
+  const button = (kind, data, icon, text) => `<button class="cta${kind}" type="button" ${data}>${stateSvg(icon)}<span>${text}</span></button>`;
   let cta = '';
-  const kb = bestStep(D, bar.counts, from, sunshine(D)), nb = kb >= 0 ? bar.counts[kb] : 0;
-  if (nb && n < 0.6 * nb && Math.abs(kb - k) > 2) cta = `<button class="cta" type="button" data-go="${S.day}|${kb * STEP}">${stateSvg(SUN)}<span>${tn('best', nb, { time: hhmm(kb * STEP) })}</span></button>`;
-  else if (isToday && !n && !nb) {
+  const near = night || n ? { i: -1 } : nearestSunny(k);
+  if (near.i >= 0) cta = button('', `data-near="${near.i}"`, cloudy ? GREY_SUN : SUN, `<b>${esc(M.venues[near.i].name)}</b> <small>${esc(t('nearest', { d: V.distance(near.d), t: V.clock(D.sunnyUntil(near.i, k) * STEP) }))}</small>`);
+  const kb = isLate(D, k) ? -1 : bestStep(D, bar.counts, night ? nowStep : Math.max(nowStep, k - HOURS_2), sunshine(D), night ? D.k1 : k + HOURS_2), nb = kb >= 0 ? bar.counts[kb] : 0;
+  if (nb && n < 0.6 * nb && Math.abs(kb - k) > 2) cta += button(cta ? ' second' : '', `data-go="${S.day}|${kb * STEP}"`, SUN, esc(tn('best', nb, { time: V.clock(kb * STEP) })));
+  else if (!n && near.i < 0) {
     const { T, c, b } = (nextBest ||= bestOf(M.day(addDays(S.day, 1))));
-    if (b >= 0) cta = `<button class="cta" type="button" data-go="${T.day}|${b * STEP}">${stateSvg(SUN)}<span>${tn('bestTomorrow', c[b], { time: hhmm(b * STEP) })}</span></button>`;
-  } else if (!n && !nb && all) sub += ` ${t('noneAllDay')}`;
-  // few places here, many elsewhere: offer the whole area
-  if (!night && n < 8) {
-    let total = 0;
-    for (let i = 0; i < M.n; i++) if (D.code(i, k) === SUN && matches(i, k) && longEnough(i, k)) total++;
-    if (total > 3 * n + 5) cta += `<button class="cta second" type="button" data-all>${tn('everywhere', total)}</button>`;
+    if (b >= 0) cta = button('', `data-go="${T.day}|${b * STEP}"`, SUN, esc(tn(isToday ? 'bestTomorrow' : 'bestNext', c[b], { time: V.clock(b * STEP) })));
+    else if (!night && !bar.counts.some((x) => x)) sub = t('noneAllDay');
   }
-  return `<p class="big" tabindex="-1">${esc(big)}</p><p class="sub">${esc(sub)}</p>${cta ? `<div class="ctas">${cta}</div>` : ''}`;
+  return html(big, sub, cta);
 }
 
 function chipsHtml() {
@@ -196,7 +216,7 @@ function renderList(k, full) {
   const r = ranked(lk, LD, k, late);
   listEl.classList.toggle('late', late);
   const focus = document.activeElement?.dataset?.i;
-  listEl.innerHTML = r.slice(0, S.shown).map(([, i]) => V.rowHtml(M.venues[i], i, LD, lk, H, dist(M.venues[i]), k)).join('');
+  listEl.innerHTML = r.slice(0, S.shown).map(([, i]) => V.rowHtml(M.venues[i], i, LD, lk, H, dist(M.venues[i]), k, grey)).join('');
   if (focus) listEl.querySelector(`[data-i="${focus}"]`)?.focus({ preventScroll: true });
   const txt = [];
   if (S.open) {
@@ -210,22 +230,22 @@ function renderList(k, full) {
   const note = $('note');
   note.hidden = !txt.length; note.textContent = txt.join(' ');
   $('after').innerHTML = r.length > S.shown ? `<button class="more" type="button" id="more">${t('more')}</button>`
-    : r.length ? '' : `<div class="empty"><p>${t('nothing')}</p><button class="more" type="button" id="widen">${t(filtered() ? 'reset' : 'widen')}</button></div>`;
+    : r.length || $('head').querySelector('.cta.plain') ? '' : `<div class="empty"><p>${t('nothing')}</p><button class="more" type="button" id="widen">${t(filtered() ? 'reset' : 'widen')}</button></div>`;
 }
 
 function renderDetail(k, full) {
   const i = S.sel, v = M.venues[i];
   if (full || !$('verdict')) {
     const focus = $('head').contains(document.activeElement) && document.activeElement.id;
-    $('head').innerHTML = V.detailHead(v, i, D, k, S.day === today());
+    $('head').innerHTML = V.detailHead(v, i, D, k, S.day === today(), grey);
     $('scroll').innerHTML = V.detailBody(v, i, D, k, H, dist(v), S.ref ? (S.ref.me ? t('here') : t('near', { p: S.ref.name })) : '');
     listEl = null;
     if (focus) $(focus)?.focus({ preventScroll: true });
-  } else $('verdict').innerHTML = V.verdictHtml(D, i, k, S.day === today());
+  } else $('verdict').innerHTML = V.verdictHtml(D, i, k, S.day === today(), grey);
   const w = wx.at(fromParis(S.day, S.min), D.el[k]);
   $('dwx').innerHTML = V.weatherHtml(w, S.day < today(), wx.n ? '' : wxTried ? 'failed' : 'loading');
   $('dopen').textContent = V.cap(V.hoursText(H, v, i, k));
-  $('dpoints').textContent = D.el[k] < MIN_ELEVATION ? t('nightSub', { rise: hhmm(D.rise), set: hhmm(D.set) }) : t(V.isGround(v) ? 'pointsGround' : 'points', { n: D.raw[i * STEPS + k] & 7 });
+  $('dpoints').textContent = D.el[k] < MIN_ELEVATION ? t('nightSub', { rise: V.clock(D.rise), set: V.clock(D.set) }) : tn('points', D.raw[i * STEPS + k] & 7);
 }
 
 // ---------- frame ----------
@@ -239,7 +259,7 @@ function frame() {
   const final = needFinal; needFinal = false;
   const k = stepNow(), night = D.el[k] < MIN_ELEVATION;
   $('time').textContent = hhmm(Math.floor(S.min));
-  bar.setTime(S.min, night ? t('nightText', { t: hhmm(S.min) }) : `${hhmm(S.min)}, ${tn('nSunThen', bar.counts[k])}`);
+  bar.setTime(S.min, night ? t('nightText', { t: V.clock(S.min) }) : `${V.clock(S.min)}, ${tn('nSunThen', bar.counts[k])}`);
   bar.draw();
   document.documentElement.style.setProperty('--now', `${Math.min(100, Math.max(0, ((S.min / STEP - D.k0) / (D.k1 - D.k0)) * 100)).toFixed(2)}%`);
   paintMarkers(k);
@@ -259,6 +279,7 @@ function slow(k, final) {
   renderClock();
   if (S.sel >= 0) renderDetail(k, final);
   else { writeHead(headHtml(k)); renderList(k, final); }
+  if (final) sheet.grow();
   if (final) { saveHash(); announce(); labelData(k); shadow?.setTreeStrength(D.leaves ? 0.75 : 0.25); }
 }
 
@@ -269,7 +290,7 @@ function writeHead(h) {
   if (h === headNow && !$('verdict')) return;
   const was = head.contains(document.activeElement) && document.activeElement;
   head.innerHTML = headNow = h;
-  if (was) (head.querySelector('all' in was.dataset ? '[data-all]' : '[data-go]') || head.querySelector('.big')).focus({ preventScroll: true });
+  if (was) (head.querySelector(`[data-${Object.keys(was.dataset)[0] || 'none'}]`) || head.querySelector('.big')).focus({ preventScroll: true });
 }
 /** Tells a screen reader the new result, a moment after the last change. The slider already speaks for itself. */
 let liveTimer;
@@ -303,25 +324,34 @@ function renderDays() {
 }
 
 // ---------- map ----------
-const setFs = (i, c) => map.setFeatureState({ source: 'places', id: i }, { c });
+/** What a marker shows: state 0 to 4, 5 = sunny but clouds expected, 9 = hidden; +16 = closed, drawn pale. */
+const CLOSED_BIT = 16;
+const setFs = (i, x) => map.setFeatureState({ source: 'places', id: i }, { c: x & 15, m: x >= CLOSED_BIT });
 function paintMarkers(k) {
   if (!mapReady) return;
+  const cloudy = grey(D, k);
   for (let i = 0; i < M.n; i++) {
-    const c = i !== S.sel && (!matches(i, k) || !longEnough(i, k)) ? 9 : D.code(i, k);
-    if (c !== mapCodes[i]) { mapCodes[i] = c; setFs(i, c); }
+    let c = D.code(i, k);
+    if (i !== S.sel && (!matches(i, k) || !longEnough(i, k))) c = 9;
+    else {
+      if (c === SUN && cloudy) c = GREY_SUN;
+      if (H.at(i, k) === CLOSED) c += CLOSED_BIT;
+    }
+    if (c !== mapCodes[i]) { mapCodes[i] = c; setFs(i, c); if (i === S.sel) selectionData(); }
   }
 }
 function labelData(k) {
   if (!mapReady) return;
-  map.getSource('names').setData({ type: 'FeatureCollection', features: M.venues.flatMap((v, i) => (mapCodes[i] === 9 ? [] : [{
+  map.getSource('names').setData({ type: 'FeatureCollection', features: M.venues.flatMap((v, i) => (mapCodes[i] === 9 || i === S.sel ? [] : [{
     type: 'Feature', geometry: { type: 'Point', coordinates: [v.lon, v.lat] },
-    properties: { n: v.name, s: mapCodes[i] === SUN ? 0 : v.kind === 'cafe' ? 1 : 2 },
+    properties: { i, n: v.name, s: mapCodes[i] === SUN || mapCodes[i] === GREY_SUN ? 0 : v.kind === 'cafe' ? 1 : 2 },
   }])) });
 }
 function selectionData() {
   if (!mapReady) return;
   const v = M.venues[S.sel];
-  const pt = (o, p) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [o.lon, o.lat] }, properties: { p } });
+  const icon = v ? `st${(mapCodes[S.sel] & 15) > 5 ? D.code(S.sel, stepNow()) : mapCodes[S.sel] & 15}` : '';
+  const pt = (o, p) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [o.lon, o.lat] }, properties: { p, n: o.name, icon } });
   map.getSource('marks').setData({ type: 'FeatureCollection', features: [...(v ? [pt(v, 'sel')] : []), ...(S.ref ? [pt(S.ref, S.ref.me ? 'me' : 'ref')] : [])] });
 }
 
@@ -342,9 +372,13 @@ function initMap() {
     return;
   }
   map.touchZoomRotate.disableRotation();
-  map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-left');
+  credits();
   map.on('error', (ev) => console.warn('map:', ev.error?.message || ev));
   map.on('moveend', () => { updateView(); });
+  map.on('movestart', (ev) => {
+    unpick(); // the user moves on: the name of a street in the search box is old now
+    if (ev.originalEvent && S.street) { S.street = false; clearSearch(); }
+  });
   // not "load": that one waits for the tiles, and a slow tile server must not hide the markers
   map.once('style.load', async () => {
     await addStateImages(map);
@@ -353,18 +387,26 @@ function initMap() {
     map.addSource('places', { type: 'geojson', data: pts, buffer: 32 });
     map.addSource('names', { type: 'geojson', data: empty });
     map.addSource('marks', { type: 'geojson', data: empty });
+    if (M.areas?.length) {
+      map.addSource('area', { type: 'geojson', data: outline(M.areas) });
+      map.addLayer({ id: 'area', type: 'line', source: 'area', layout: { 'line-cap': 'round' }, paint: { 'line-color': '#1f6b4c', 'line-width': 2.5, 'line-dasharray': [2, 2.2], 'line-opacity': 0.75 } });
+    }
     map.addLayer({ id: 'marks-ref', type: 'circle', source: 'marks', filter: ['!=', ['get', 'p'], 'sel'], paint: { 'circle-radius': ['match', ['get', 'p'], 'me', 8, 7], 'circle-color': '#1d3c8f', 'circle-stroke-color': '#fff', 'circle-stroke-width': 3 } });
     // One layer for each state, the sun on top. The state is a feature state: a new time repaints, nothing is laid out again.
-    for (const c of [4, 0, 1, 2, 3]) {
-      const big = c === SUN ? 1.12 : c === 0 ? 0.82 : c === SET ? 0.6 : 1;
+    for (const c of [4, 0, 1, 2, 5, 3]) {
+      const big = c === SUN || c === GREY_SUN ? 1.12 : c === 0 ? 0.82 : c === SET ? 0.6 : 1, far = c === 0 || c === SET ? 0.62 : 1; // small dots where the places are dense
       map.addLayer({ id: `st${c}`, type: 'symbol', source: 'places',
-        layout: { 'icon-image': `st${c}`, 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'icon-size': ['interpolate', ['linear'], ['zoom'], 12, 0.3 * big, 14, 0.55 * big, 15.5, 0.85 * big, 17, 1.05 * big, 19, 1.4 * big] },
-        paint: { 'icon-opacity': ['case', ['==', ['feature-state', 'c'], c], 1, 0], 'icon-opacity-transition': { duration: 0 } } });
+        layout: { 'icon-image': `st${c}`, 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'icon-size': ['interpolate', ['linear'], ['zoom'], 12, 0.3 * big * far, 14.6, 0.64 * big * far, 15.8, 0.88 * big, 17, 1.05 * big, 19, 1.4 * big] },
+        paint: { 'icon-opacity': ['case', ['==', ['feature-state', 'c'], c], ['case', ['boolean', ['feature-state', 'm'], false], 0.36, 1], 0], 'icon-opacity-transition': { duration: 0 } } });
     }
     map.addLayer({ id: 'names', type: 'symbol', source: 'names', minzoom: 15.6,
       layout: { 'text-field': ['get', 'n'], 'text-font': ['Noto Sans Bold'], 'text-size': ['interpolate', ['linear'], ['zoom'], 15.6, 11.5, 18, 14], 'text-variable-anchor': ['top', 'left', 'right', 'bottom'], 'text-radial-offset': 0.95, 'text-justify': 'auto', 'text-max-width': 9, 'symbol-sort-key': ['get', 's'] },
       paint: { 'text-color': ['match', ['get', 's'], 0, '#14224d', '#3d4a73'], 'text-halo-color': 'rgba(255,255,255,.95)', 'text-halo-width': 1.8 } });
     map.addLayer({ id: 'marks-sel', type: 'circle', source: 'marks', filter: ['==', ['get', 'p'], 'sel'], paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 13, 13, 17, 20], 'circle-color': 'rgba(0,0,0,0)', 'circle-stroke-color': '#1d3c8f', 'circle-stroke-width': 4 } });
+    // the open place lies above all labels, and the other names keep away from it
+    map.addLayer({ id: 'sel-icon', type: 'symbol', source: 'marks', filter: ['==', ['get', 'p'], 'sel'],
+      layout: { 'icon-image': ['get', 'icon'], 'icon-allow-overlap': true, 'icon-size': ['interpolate', ['linear'], ['zoom'], 13, 0.8, 17, 1.15], 'text-field': ['get', 'n'], 'text-font': ['Noto Sans Bold'], 'text-size': 14, 'text-anchor': 'top', 'text-offset': [0, 1.6], 'text-max-width': 9, 'text-optional': true, 'text-allow-overlap': true },
+      paint: { 'text-color': '#14224d', 'text-halo-color': '#fff', 'text-halo-width': 2 } });
     mapCodes = new Uint8Array(M.n).fill(255);
     mapReady = true;
     selectionData();
@@ -373,18 +415,58 @@ function initMap() {
     initShadow();
   });
   map.on('click', (ev) => {
-    if (!mapReady) return;
-    const r = 24, { x, y } = ev.point;
-    let best = -1, d = 1e9;
-    for (const f of map.queryRenderedFeatures([[x - r, y - r], [x + r, y + r]], { layers: ['st3', 'names'] })) {
-      if (f.id == null || mapCodes[f.id] === 9) continue;
+    if (!mapReady || unpick()) return;
+    const r = 24, { x, y } = ev.point, near = [];
+    for (const f of map.queryRenderedFeatures([[x - r, y - r], [x + r, y + r]], { layers: ['st3'] })) { // every layer holds all places
+      if (f.id == null || mapCodes[f.id] === 9 || near.some((q) => q.i === f.id)) continue;
       const v = M.venues[f.id], p = map.project([v.lon, v.lat]);
-      const q = Math.hypot(p.x - x, p.y - y) - (mapCodes[f.id] === SUN ? 4 : 0);
-      if (q < d) { d = q; best = f.id; }
+      near.push({ i: f.id, d: Math.hypot(p.x - x, p.y - y) });
     }
-    if (best >= 0) select(best, { fly: false }); else closePlace();
+    const ids = tapChoice(near);
+    if (!ids.length || near.find((q) => q.i === ids[0]).d > 12) { // a tap on a name means that place
+      const l = map.queryRenderedFeatures(ev.point, { layers: ['names'] })[0];
+      if (l) { select(l.properties.i, { fly: false }); return; }
+    }
+    if (ids.length > 1) pick(ids, x, y);
+    else if (ids.length) select(ids[0], { fly: false });
+    else closePlace();
   });
   map.on('mousemove', (ev) => { map.getCanvas().style.cursor = mapReady && map.queryRenderedFeatures([[ev.point.x - 8, ev.point.y - 8], [ev.point.x + 8, ev.point.y + 8]], { layers: ['st3'] }).length ? 'pointer' : ''; });
+}
+
+/** The credits of the map: closed at the start, and every link opens in a new tab. */
+function credits() {
+  map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-left');
+  const box = map.getContainer().querySelector('.maplibregl-ctrl-attrib');
+  let touched = false;
+  const tidy = () => {
+    for (const a of box.querySelectorAll('a:not([target])')) { a.target = '_blank'; a.rel = 'noopener'; }
+    if (!touched && box.classList.contains('maplibregl-compact-show')) { box.classList.remove('maplibregl-compact-show'); box.removeAttribute('open'); }
+  };
+  box.addEventListener('click', () => { touched = true; }, true);
+  new MutationObserver(tidy).observe(box, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+  tidy();
+}
+
+/** Several places below one finger: a small list to choose from, close to the finger. */
+const unpick = () => { const was = !$('pick').hidden; $('pick').hidden = true; return was; };
+function pick(ids, x, y) {
+  const box = $('pick'), some = ids.slice(0, 5);
+  box.innerHTML = `<p>${t('pickOne')}</p>${some.map((i) => `<button type="button" data-i="${i}">${stateSvg(mapCodes[i] & 15)}<span>${esc(M.venues[i].name)}</span></button>`).join('')}`
+    + (ids.length > some.length ? `<button type="button" data-zoom>${t('closerIn')}</button>` : '');
+  box.setAttribute('aria-label', t('pickOne'));
+  box.onclick = (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    unpick();
+    if (b.dataset.i) select(+b.dataset.i, { fly: false });
+    else map.easeTo({ zoom: map.getZoom() + 1.6, around: map.unproject([x, y]), duration: calm() ? 0 : 500 });
+  };
+  box.hidden = false;
+  const w = box.offsetWidth, h = box.offsetHeight, end = innerHeight - 12;
+  box.style.left = `${Math.max(8, Math.min(innerWidth - w - 8, x - w / 2))}px`;
+  box.style.top = `${Math.max(64, y + 16 + h < end ? y + 16 : y - 16 - h > 64 ? y - 16 - h : end - h)}px`;
+  box.querySelector('button').focus({ preventScroll: true });
 }
 
 async function initShadow() {
@@ -402,12 +484,12 @@ function updateView(quiet) {
   if (!map) { inView.fill(1); return; }
   const p = sheet.padding(), c = map.getContainer();
   const a = map.unproject([p.left, p.top]), b = map.unproject([c.clientWidth - p.right, c.clientHeight - p.bottom]);
-  let any = false;
   for (let i = 0; i < M.n; i++) {
     const v = M.venues[i];
     inView[i] = v.lon >= a.lng && v.lon <= b.lng && v.lat <= a.lat && v.lat >= b.lat ? 1 : 0;
-    any ||= inView[i];
   }
+  const mid = map.unproject([(p.left + c.clientWidth - p.right) / 2, (p.top + c.clientHeight - p.bottom) / 2]);
+  S.mid = { lon: mid.lng, lat: mid.lat };
   S.shown = 30;
   if (!quiet) { countDay(); schedule(true); }
 }
@@ -418,6 +500,18 @@ function flyTo(o, zoom) {
   map.easeTo({ center: [o.lon, o.lat], zoom: Math.max(map.getZoom(), zoom), padding: { top: 0, left: 0, right: 0, bottom: 0 }, offset: [(p.left - p.right) / 2, (p.top - p.bottom) / 2], duration: calm() ? 0 : 650 });
 }
 
+/** Moves the map so that all points are visible, without zooming in further than maxZoom. */
+function fit(points, maxZoom) {
+  if (!map) { schedule(true); return; }
+  const p = sheet.padding(), xs = points.map((o) => o.lon), ys = points.map((o) => o.lat);
+  map.fitBounds([[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]], { padding: { top: p.top + 28, bottom: p.bottom + 28, left: p.left + 28, right: p.right + 28 }, maxZoom, duration: calm() ? 0 : 650 });
+}
+/** Opens a place and zooms out only as far as needed to see it together with the starting point. */
+function reveal(i) {
+  const from = S.ref || S.mid;
+  select(i, { fly: false });
+  if (map) fit(from ? [from, M.venues[i]] : [M.venues[i]], Math.max(map.getZoom(), 14));
+}
 function showAll() {
   const b = M.box, p = sheet.padding();
   map?.fitBounds([[b.w, b.s], [b.e, b.n]], { padding: { top: p.top + 10, bottom: p.bottom + 10, left: p.left + 10, right: p.right + 10 }, duration: calm() ? 0 : 600 });
@@ -427,6 +521,8 @@ function showAll() {
 function select(i, { fly = true, push = true } = {}) {
   const before = S.sel;
   S.sel = i;
+  unpick();
+  sheet.needed = 0;
   if (i >= 0) {
     if (before < 0) select.scroll = $('scroll').scrollTop;
     renderDetail(stepNow(), true);
@@ -519,7 +615,10 @@ function search(q) {
     const vs = [];
     search.index.forEach(([a, c], i) => { const x = score(a) * 2 || score(c); if (x) vs.push([x, i]); });
     vs.sort((x, y) => y[0] - x[0]);
-    hits = [...pl, ...vs.slice(0, 6).map(([, i]) => ({ i, name: M.venues[i].name, sub: [M.venues[i].kind !== 'other' && V.kindName(M.venues[i]), M.venues[i].addr].filter(Boolean).join(' · ') }))];
+    search.streets ||= streetIndex(M.venues);
+    const { exact, others } = findStreets(search.streets, words);
+    const st = (x) => ({ ids: x.ids, name: V.cap(x.name), sub: tn('streetN', x.ids.length), kind: 'street' });
+    hits = [...exact.map(st), ...pl, ...others.slice(0, 3).map(st), ...vs.slice(0, 6).map(([, i]) => ({ i, name: M.venues[i].name, sub: [M.venues[i].kind !== 'other' && V.kindName(M.venues[i]), M.venues[i].addr].filter(Boolean).join(' · ') }))];
   }
   hitAt = hits.length ? 0 : -1;
   renderHits(q);
@@ -528,7 +627,7 @@ function renderHits(q = $('q').value) {
   const ul = $('hits');
   ul.hidden = !q.trim();
   $('q').setAttribute('aria-expanded', String(!ul.hidden));
-  ul.innerHTML = hits.map((h, n) => `<li role="option" id="hit${n}" data-n="${n}" aria-selected="${n === hitAt}">${h.i == null ? `<span class="m">${h.kind === 'metro' ? 'M' : '●'}</span>` : stateSvg(D.code(h.i, stepNow()))}<span><b>${esc(h.name)}</b><small>${esc(h.sub)}</small></span></li>`).join('')
+  ul.innerHTML = hits.map((h, n) => `<li role="option" id="hit${n}" data-n="${n}" aria-selected="${n === hitAt}">${h.i == null ? `<span class="m">${h.kind === 'metro' ? 'M' : h.kind === 'street' ? V.ROAD : '●'}</span>` : stateSvg(D.code(h.i, stepNow()))}<span><b>${esc(h.name)}</b><small>${esc(h.sub)}</small></span></li>`).join('')
     || `<li>${t('nothing')}</li>`;
   if (hitAt >= 0) $('q').setAttribute('aria-activedescendant', `hit${hitAt}`); else $('q').removeAttribute('aria-activedescendant');
   $('q-clear').hidden = !q;
@@ -537,10 +636,19 @@ function choose(h) {
   if (!h) return;
   $('hits').hidden = true;
   $('q').setAttribute('aria-expanded', 'false');
-  $('q').value = h.name;
   $('q').blur();
-  if (h.i != null) { select(h.i); return; }
+  S.street = false;
+  if (h.i != null) { clearSearch(); if (S.ref && !S.ref.me) S.ref = null; select(h.i); return; }
+  $('q').value = h.name; $('q-clear').hidden = false;
   closePlace();
+  if (h.ids) { // a street: show all its places
+    S.street = true;
+    if (S.ref && !S.ref.me) S.ref = null;
+    selectionData();
+    if (sheet.pos === 'full') sheet.set('half');
+    fit(h.ids.map((i) => M.venues[i]), 16.8);
+    return;
+  }
   S.ref = { lon: h.lon, lat: h.lat, name: h.name };
   $('locate').classList.remove('on');
   selectionData();
@@ -548,13 +656,15 @@ function choose(h) {
   if (sheet.pos === 'full') sheet.set('half');
 }
 
+const clearSearch = () => { $('q').value = ''; hits = []; renderHits(''); };
+
 function locate() {
   if (!navigator.geolocation) return toast(t('locDenied'));
   const asked = S.sel;
   navigator.geolocation.getCurrentPosition((p) => {
     const o = { lon: p.coords.longitude, lat: p.coords.latitude, name: '', me: true }, b = M.box;
     if (o.lon < b.w - 0.03 || o.lon > b.e + 0.03 || o.lat < b.s - 0.02 || o.lat > b.n + 0.02) return toast(t('locFar'));
-    S.ref = o;
+    S.ref = o; S.street = false; clearSearch();
     $('locate').classList.add('on');
     selectionData();
     if (S.sel !== asked) { schedule(true); return; } // meanwhile the user opened a place: leave it open
@@ -576,6 +686,7 @@ function texts() {
   $('title').textContent = t('title');
   $('q').placeholder = t('search'); $('q').setAttribute('aria-label', t('search'));
   $('now').textContent = t('now');
+  $('shadows').querySelector('span').textContent = t('shadowsShort');
   $('q-clear').innerHTML = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M7 7l10 10M17 7L7 17"/></svg>';
   for (const [id, key] of [['locate', 'locate'], ['shadows', 'shadows'], ['about-btn', 'about'], ['q-clear', 'clear'], ['hits', 'search'], ['slider', 'time'], ['bar', 'chart']]) {
     $(id).setAttribute('aria-label', t(key));
@@ -594,10 +705,15 @@ function events() {
   $('day').onclick = () => { const open = $('days').hidden; if (open) renderDays(); $('days').hidden = !open; $('day').setAttribute('aria-expanded', String(open)); };
   const closeDays = () => { $('days').hidden = true; $('day').setAttribute('aria-expanded', 'false'); };
   $('days').addEventListener('click', (e) => { const b = e.target.closest('[data-day]'); if (b) { setDay(b.dataset.day); closeDays(); $('day').focus(); } });
-  $('days').addEventListener('change', (e) => { if (e.target.id === 'date' && isDay(e.target.value) && e.target.validity.valid) { setDay(e.target.value); if (!e.target.matches(':focus-visible')) closeDays(); } });
+  $('days').addEventListener('change', (e) => { if (e.target.id === 'date' && isDay(e.target.value) && e.target.validity.valid) { setDay(e.target.value); if (!typed) closeDays(); } });
+  // typing a date with the keys gives a valid date before it is complete: then the panel stays open
+  let typed = false;
+  $('days').addEventListener('keydown', (e) => { typed = e.target.id === 'date' && e.key !== 'Enter'; });
+  $('days').addEventListener('pointerdown', () => { typed = false; });
   $('head').addEventListener('click', (e) => {
     const go = e.target.closest('[data-go]');
     if (go) { const [d, m] = go.dataset.go.split('|'); setDay(d, +m); }
+    else if (e.target.closest('[data-near]')) reveal(+e.target.closest('[data-near]').dataset.near);
     else if (e.target.closest('[data-all]')) showAll();
     else if (e.target.closest('#back')) closePlace();
     else if (e.target.closest('#share')) share();
@@ -648,6 +764,7 @@ function events() {
   });
   addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || about.open) return;
+    if (unpick()) return;
     if (!$('days').hidden) { closeDays(); $('day').focus(); } else closePlace();
   });
   addEventListener('popstate', onHistory);
@@ -709,7 +826,7 @@ async function start() {
   countDay();
   events();
   sheet.onPos = gripLabel;
-  sheet.set(innerHeight < 700 ? 'peek' : 'half');
+  sheet.set('half');
   sheet.onResize = () => { clearTimeout(start.rz); start.rz = setTimeout(() => updateView(), 320); };
   schedule(true);
   lastToday = today();

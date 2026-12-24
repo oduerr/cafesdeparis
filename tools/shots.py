@@ -1,6 +1,6 @@
-"""Screenshots and task checks of the site in Chrome. Starts and stops its own web server.
+"""Screenshots of the site. Starts and stops its own web server.
 
-.venv/bin/python tools/shots.py OUTDIR [--only NAME]
+.venv/bin/python tools/shots.py OUTDIR [--only NAME] [--browser chrome|webkit|firefox]
 """
 import argparse
 import functools
@@ -16,6 +16,7 @@ DOCS = Path(__file__).parent.parent / "docs"
 a = argparse.ArgumentParser()
 a.add_argument("out", type=Path)
 a.add_argument("--only", default="")
+a.add_argument("--browser", default="chrome")
 A = a.parse_args()
 A.out.mkdir(parents=True, exist_ok=True)
 
@@ -48,15 +49,21 @@ SHOTS = [
     ("desk-winter-detail", (1440, 900, 1), "de-DE", WINTER, lambda p: p.click("#list .row >> nth=0")),
     ("desk-close", (1440, 900, 1), "fr-FR", SUMMER, lambda p: (p.evaluate("__app.map.jumpTo({center:[2.3795,48.8655],zoom:16.8})"), p.wait_for_timeout(1500))),
     ("desk-night", (1440, 900, 1), "en-GB", "#d=2026-06-15&t=22:00", None),
+    ("safari", (390, 660, 3), "de-DE", WINTER, None),
+    ("safari-fr", (390, 660, 3), "fr-FR", SUMMER, None),
+    ("pixel", (412, 860, 2.6), "de-DE", WINTER, None),
+    ("pixel-detail", (412, 860, 2.6), "de-DE", WINTER, lambda p: p.click("#list .row >> nth=0")),
+    ("tablet", (820, 1180, 2), "de-DE", WINTER, None),
+    ("land-detail", (844, 390, 2), "de-DE", SUMMER, lambda p: p.click("#list .row >> nth=0")),
     ("land", (844, 390, 2), "de-DE", SUMMER, None),
 ]
 log = {}
 with sync_playwright() as pw:
-    b = pw.chromium.launch(channel="chrome", args=["--use-angle=metal", "--enable-gpu"])
+    b = pw.chromium.launch(channel="chrome", args=["--use-angle=metal", "--enable-gpu"]) if A.browser == "chrome" else getattr(pw, A.browser).launch()
     for name, (w, h, dpr), lang, hash_, step in SHOTS:
         if A.only and A.only not in name:
             continue
-        cx = b.new_context(viewport={"width": w, "height": h}, device_scale_factor=dpr, locale=lang, timezone_id="America/New_York", has_touch=w < 900, is_mobile=w < 900)
+        cx = b.new_context(viewport={"width": w, "height": h}, device_scale_factor=dpr, locale=lang, timezone_id="America/New_York", has_touch=w < 900, **({} if A.browser == "firefox" else {"is_mobile": w < 900}))
         p = cx.new_page()
         err = []
         p.on("console", lambda m: err.append(f"{m.type}: {m.text[:200]}") if m.type in ("error", "warning") else None)

@@ -45,7 +45,20 @@ export class Sheet {
   heights() {
     const free = innerHeight - this.dock.offsetHeight - 76;
     const peek = Math.min(free, 22 + this.head.offsetHeight);
-    return { peek, half: Math.max(peek, Math.round(Math.min(free * 0.74, Math.max(peek + 190, free * 0.5)))), full: free };
+    return { peek, half: Math.max(peek, Math.round(Math.min(free * 0.8, Math.max(peek + (this.needed || 190), free * 0.42)))), full: free };
+  }
+
+  /** Below the head there must be room for the filters and two whole rows. */
+  need() {
+    const r = this.scroll.querySelectorAll('.row')[1];
+    return r ? Math.ceil(r.getBoundingClientRect().bottom - this.scroll.getBoundingClientRect().top + this.scroll.scrollTop) : 190;
+  }
+  /** After new content: the half open sheet only grows, so that it does not jump while the time changes. */
+  grow() {
+    const n = this.need();
+    if (this.wide.matches || n <= (this.needed || 0)) return;
+    this.needed = n;
+    if (this.pos === 'half') this.set('half');
   }
 
   px(h) { document.documentElement.style.setProperty('--sheet', `${Math.round(h)}px`); }

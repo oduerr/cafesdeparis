@@ -1,8 +1,13 @@
-"""Real tasks, keyboard, failures and speed in Chrome. .venv/bin/python tools/check_tasks.py OUTDIR"""
+"""Real tasks, keyboard, failures and speed.
+
+.venv/bin/python tools/check_tasks.py OUTDIR [--browser chrome|webkit|firefox] [group ...]
+Without a group: all groups at the same time as own processes, each with its own folder, then `speed` alone.
+"""
 import functools
 import json
 import re
 import http.server
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -10,7 +15,11 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 DOCS = Path(__file__).parent.parent / "docs"
-OUT = Path(sys.argv[1])
+ARGS = sys.argv[1:]
+BROWSER = "chrome"
+if "--browser" in ARGS:
+    n = ARGS.index("--browser"); BROWSER = ARGS[n + 1]; del ARGS[n:n + 2]
+OUT = Path(ARGS[0])
 OUT.mkdir(parents=True, exist_ok=True)
 
 
@@ -19,6 +28,7 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+http.server.ThreadingHTTPServer.handle_error = lambda *_: None  # a page closed early
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(DOCS)))
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 BASE = f"http://127.0.0.1:{srv.server_port}/"
@@ -32,7 +42,7 @@ def ok(name, cond, info=""):
 
 
 def page(b, w=390, h=844, lang="de-DE", hash_="", wait=True, init=None, block=None, prep=None, **kw):
-    cx = b.new_context(viewport={"width": w, "height": h}, device_scale_factor=2 if w < 900 else 1, locale=lang, has_touch=w < 900, is_mobile=w < 900, timezone_id="Asia/Tokyo", **kw)
+    cx = b.new_context(viewport={"width": w, "height": h}, device_scale_factor=2 if w < 900 else 1, locale=lang, has_touch=w < 900, **({} if BROWSER == "firefox" else {"is_mobile": w < 900}), timezone_id="Asia/Tokyo", **kw)
     cx.set_default_timeout(8000)
     p = cx.new_page()
     p.errs = []
@@ -62,7 +72,7 @@ def near_menilmontant(b):
     r = p.evaluate("[__app.D.k0*5, __app.D.k1*5]")
     x = lambda m: box["x"] + 9 + (m - r[0]) / (r[1] - r[0]) * (box["width"] - 18)
     y = box["y"] + 30
-    p.mouse.move(x(720), y); p.mouse.down(); p.mouse.move(x(900), y, steps=8); p.mouse.move(x(1020), y, steps=8); p.mouse.up()
+    p.mouse.move(x(720), y); p.mouse.down(); p.mouse.move(x(900), y, steps=8); p.mouse.move(x(1020), y, steps=8); p.mouse.up(); p.wait_for_timeout(200)
     ok("drag to 17:00", p.inner_text("#time") == "17:00", p.inner_text("#time"))
     p.fill("#q", "menilm"); p.keyboard.press("Enter"); p.wait_for_timeout(1300)
     p.click("[data-f=cafe]"); p.wait_for_timeout(500)
@@ -84,7 +94,7 @@ def near_menilmontant(b):
 def tomorrow_noon(b):
     p = page(b)
     p.click("#day"); p.click("#days [data-day] >> nth=1")
-    p.focus("#slider"); p.keyboard.press("Home")
+    p.focus("#slider"); p.keyboard.press("Home"); p.wait_for_timeout(200)
     for key, n in (("PageUp", 12), ("ArrowLeft", 12)):
         for _ in range(n):
             tm = p.inner_text("#time")
@@ -95,9 +105,6 @@ def tomorrow_noon(b):
     ok("tomorrow at noon by keyboard", p.inner_text("#time") == "12:00" and "Morgen" in p.inner_text("#day"), p.inner_text("#head").replace("\n", " / ") + " / " + p.inner_text("#wx"))
     ok("slider speaks", "12:00" in p.get_attribute("#slider", "aria-valuetext"), p.get_attribute("#slider", "aria-valuetext"))
     p.screenshot(path=OUT / "task2.png")
-    if p.locator("[data-all]").count():
-        p.click("[data-all]"); p.wait_for_timeout(1500)
-        ok("whole area", p.evaluate("__app.map.getZoom()") < 13.5, p.evaluate(head)); p.screenshot(path=OUT / "task2b.png")
 
 
 def filters(b):
@@ -115,7 +122,7 @@ def keyboard(b):
     p = page(b, 1440, 900, "en-GB", "#d=2026-06-15&t=17:00")
     seen = []
     for _ in range(26):
-        p.keyboard.press("Tab")
+        p.keyboard.press("Alt+Tab" if BROWSER == "webkit" else "Tab")  # Safari: Tab alone skips buttons
         seen.append(p.evaluate("(e=>e.id||e.dataset.f||e.className||e.tagName)(document.activeElement)"))
     ok("Tab reaches search, filters, rows", {"q", "locate", "shadows", "about-btn", "open"} <= set(seen) and "row" in seen, seen[:14])
     p.focus("#list .row >> nth=1"); p.keyboard.press("Enter"); p.wait_for_timeout(900)
@@ -173,7 +180,7 @@ def regressions(b):
     ok("23 grip label", p.get_attribute("#grip", "aria-label") == "Liste schließen", p.get_attribute("#grip", "aria-label"))
     # 3
     p = page(b, hash_="#d=2026-12-26&t=20:00")
-    p.click("[data-all]") if p.locator("[data-all]").count() else p.evaluate("__app.map.jumpTo({center:[2.389,48.863],zoom:11.5})")
+    p.click("[data-all]") if p.locator("[data-all]").count() else p.evaluate("__app.map.jumpTo({center:[2.389,48.84],zoom:12})")
     p.wait_for_timeout(900); p.click("[data-f=open]"); p.wait_for_function("__app.H.done===__app.M.n"); p.wait_for_timeout(500)
     ok("3 open at 20:00 after sunset", "geschlossen" not in p.inner_text("#list") and "nächsten Tag" in p.inner_text("#note") and "unbekannt" in p.inner_text("#note"), p.inner_text("#note"))
     # 4
@@ -264,7 +271,7 @@ def new_fields(b):
         p.route("**/data/venues.json", lambda r: r.fulfill(content_type="application/json", body=json.dumps(d)))
 
     p = page(b, 360, 640, "fr-FR", "#d=2026-06-15&t=13:00", prep=give)
-    p.click("#grip"); p.wait_for_timeout(400); p.click("#grip"); p.wait_for_timeout(400); p.screenshot(path=OUT / "chips.png")
+    p.click("#grip"); p.wait_for_timeout(400); p.screenshot(path=OUT / "chips.png")
     vis = "[...__app.codes].map((c,i)=>c===9?-1:i).filter(i=>i>=0).map(i=>__app.M.venues[i])"
     p.click("[data-f=park]"); p.wait_for_timeout(300)
     ok("parks chip", p.evaluate(f"{vis}.map(v=>v.name)") == ["Parc de test"])
@@ -284,6 +291,97 @@ def new_fields(b):
     ok("data of two builds: message", "neu" in p.inner_text("#head"), p.inner_text("#head").replace("\n", " | "))
 
 
+def usertest(b):
+    """Findings of the user test (revision 2)."""
+    rows = """(() => { const s=document.querySelector('#scroll').getBoundingClientRect();
+      return [...document.querySelectorAll('#list .row')].filter(r=>{const q=r.getBoundingClientRect(); return q.top>=s.top-1&&q.bottom<=s.bottom+1}).length })()"""
+
+    def weather(sun, cloud):  # a forecast that is the same at every hour
+        def prep(p):
+            def give(r):
+                t0 = 1798000000 // 86400 * 86400
+                n = 24 * 12
+                h = {"time": [t0 + 3600 * i for i in range(n)], "cloud_cover": [cloud] * n, "sunshine_duration": [sun * 3600] * n, "temperature_2m": [9.0] * n, "direct_radiation": [100] * n}
+                r.fulfill(content_type="application/json", headers={"access-control-allow-origin": "*"}, body=json.dumps({"hourly": h}))
+            p.route("**/api.open-meteo.com/**", give)
+        return prep
+
+    sunny, dull = weather(1, 5), weather(0.1, 90)
+    # 1 closed places
+    p = page(b, hash_="#d=2026-12-26&t=10:15", prep=sunny); p.wait_for_function("__app.H.done===__app.M.n"); p.wait_for_timeout(500)
+    q = p.evaluate("""(() => { const {M,H,map}=__app,D=__app.D,k=123; let open=0,shut=0; const list=[...document.querySelectorAll('#list .row')].map(r=>+r.dataset.i);
+      for (let i=0;i<M.n;i++) if (D.code(i,k)===3) (H.at(i,k)===1?shut++:open++); const c=[...__app.codes];
+      const cl=list.map(i=>H.at(i,k)===1); return {open,shut,pale:c.filter(x=>x===19).length,firstClosed:cl.indexOf(true),openAfter:cl.lastIndexOf(false)} })()""")
+    ok("U1 closed places are pale and last in the list", q["pale"] == q["shut"] > 0 and (q["firstClosed"] < 0 or q["openAfter"] < q["firstClosed"]), q)
+    ok("U1 headline", "geschlossen" in p.inner_text("#head"), p.inner_text("#head").replace("\n", " | "))
+    p.screenshot(path=OUT / "u1.png")
+    # 2 grey sky
+    p = page(b, hash_="#d=2026-12-26&t=11:00", prep=dull)
+    i = p.evaluate("(()=>{for(let i=0;i<__app.M.n;i++)if(__app.D.code(i,132)===3&&__app.D.sunnyUntil(i,132)>140)return i})()")
+    ok("U2 markers without a yellow sun", p.evaluate("[...__app.codes].every(c=>(c&15)!==3) && [...__app.codes].some(c=>(c&15)===5)"), p.inner_text("#head").replace("\n", " | "))
+    p.screenshot(path=OUT / "u2.png")
+    p.goto(BASE + "#d=2026-12-26&t=11:00&v=" + p.evaluate(f"__app.M.venues[{i}].id")); p.reload(); p.wait_for_selector("#dname"); p.wait_for_timeout(1500)
+    ok("U2 detail", "aber wohl bewölkt" in p.inner_text("#verdict"), p.inner_text("#verdict")); p.screenshot(path=OUT / "u2d.png")
+    # 3 first screen
+    for w, h in ((390, 660), (393, 659), (412, 860), (390, 844), (360, 640)):
+        for lang in ("de-DE", "fr-FR"):
+            p = page(b, w, h, lang, "#d=2026-12-26&t=12:30", prep=sunny); p.wait_for_timeout(500)
+            n = p.evaluate(rows); mapH = p.evaluate("document.querySelector('#sheet').getBoundingClientRect().top - document.querySelector('#top').getBoundingClientRect().bottom")
+            ok(f"U3 {w}x{h} {lang[:2]}: two rows and some map", n >= 2 and mapH >= (110 if w > 360 else 100), f"{n} rows, {mapH:.0f} px of map")
+            line = p.evaluate("[...document.querySelectorAll('#wx span')].every(e=>e.getClientRects().length===1 && e.getBoundingClientRect().right <= document.querySelector('#now').getBoundingClientRect().left)")
+            ok(f"U11 {w}x{h} {lang[:2]}: one line in the blue bar", line, p.inner_text("#wx"))
+            p.screenshot(path=OUT / f"u3-{w}x{h}-{lang[:2]}.png"); p.context.close()
+    # 4 nearest sunny place
+    p = page(b, geolocation={"longitude": 2.3835, "latitude": 48.8665}, permissions=["geolocation"], hash_="#d=2026-12-26&t=12:30", prep=sunny)
+    p.click("#locate"); p.wait_for_timeout(1500); p.screenshot(path=OUT / "u4.png")
+    if p.locator("[data-near]").count():
+        z = p.evaluate("__app.map.getZoom()"); txt = p.inner_text("[data-near]").replace("\n", " ")
+        p.click("[data-near]"); p.wait_for_timeout(1200)
+        inside = p.evaluate("(()=>{const v=__app.M.venues[__app.S.sel],q=__app.map.project([v.lon,v.lat]);return q.x>0&&q.x<innerWidth&&q.y>56&&q.y<document.querySelector('#sheet').getBoundingClientRect().top})()")
+        ok("U4 nearest sunny place", inside and "bis" in txt, f"{txt}; zoom {z:.1f} -> {p.evaluate('__app.map.getZoom()'):.1f}"); p.screenshot(path=OUT / "u4b.png")
+    else:
+        ok("U4 nearest sunny place", False, p.inner_text("#head"))
+    # 5 dense streets
+    p = page(b, hash_="#d=2026-06-15&t=17:00")
+    hit = p.evaluate("""(() => { const {M,map}=__app, r=document.querySelector('#sheet').getBoundingClientRect().top, P=[];
+      for(let i=0;i<M.n;i++){const q=map.project([M.venues[i].lon,M.venues[i].lat]); if(q.x>30&&q.x<innerWidth-30&&q.y>90&&q.y<r-40)P.push([i,q.x,q.y])}
+      const pair=P.find(a=>P.some(b=>b!==a&&Math.hypot(a[1]-b[1],a[2]-b[2])<9)); return pair })()""")
+    p.touchscreen.tap(hit[1], hit[2]); p.wait_for_timeout(500)
+    n = p.locator(".pick button").count(); ok("U5 choice between close places", n >= 2 and p.evaluate("__app.S.sel") < 0, f"{n} entries"); p.screenshot(path=OUT / "u5.png")
+    p.click(".pick button >> nth=0"); p.wait_for_timeout(600); ok("U5 the choice opens", p.evaluate("__app.S.sel") >= 0)
+    # 6 credits
+    p = page(b, prep=sunny)
+    ok("U6 credits closed at the start", not p.evaluate("document.querySelector('.maplibregl-ctrl-attrib').classList.contains('maplibregl-compact-show')"))
+    p.click(".maplibregl-ctrl-attrib-button"); p.wait_for_timeout(300)
+    a = p.evaluate("[...document.querySelectorAll('.maplibregl-ctrl-attrib a')].map(a=>[a.target,a.rel])")
+    ok("U6 credits open, links in a new tab", p.locator(".maplibregl-ctrl-attrib-inner").is_visible() and a and all(x == ["_blank", "noopener"] for x in a), a)
+    # 7 streets
+    p.fill("#q", "rue Oberkampf"); first = p.inner_text("#hit0").replace("\n", " | "); p.screenshot(path=OUT / "u7.png"); p.keyboard.press("Enter"); p.wait_for_timeout(1300)
+    out = p.evaluate("""(() => { const {M,map}=__app, top=document.querySelector('#sheet').getBoundingClientRect().top; let all=0,out=0;
+      for (const v of M.venues) if (/rue oberkampf$/i.test(v.addr||'')) { all++; const q=map.project([v.lon,v.lat]); if(q.x<0||q.x>innerWidth||q.y<56||q.y>top) out++ } return [all,out] })()""")
+    ok("U7 street", "Rue Oberkampf" in first and "Straße" in first and out[0] > 10 and out[1] == 0, f"{first}; {out[0]} places, {out[1]} outside"); p.screenshot(path=OUT / "u7b.png")
+    # 8 evening in June
+    p = page(b, hash_="#d=2027-06-21&t=20:00"); p.wait_for_function("__app.H.done===__app.M.n"); p.wait_for_timeout(400)
+    go = p.evaluate("[...document.querySelectorAll('[data-go]')].map(e=>e.dataset.go)")
+    ok("U8 only times within two hours", all(g.startswith("2027-06-21") and abs(int(g.split("|")[1]) - 1200) <= 120 for g in go), f"{go}; {p.inner_text('#head')}".replace("\n", " | ")); p.screenshot(path=OUT / "u8.png")
+    # 9 outside
+    p.evaluate("__app.map.jumpTo({center:[2.335,48.86],zoom:15})"); p.wait_for_timeout(700)
+    ok("U9 outside the area", "keine Daten" in p.inner_text("#head"), p.inner_text("#head").replace("\n", " | ")); p.screenshot(path=OUT / "u9.png")
+    p.click("[data-all]"); p.wait_for_timeout(1400); ok("U9 back to the area", "keine Daten" not in p.inner_text("#head")); p.screenshot(path=OUT / "u9b.png")
+    # 13
+    p = page(b, hash_="#d=2026-12-26&t=12:30", prep=sunny)
+    p.click("#day"); p.click("#days label") if BROWSER != "chrome" else None; p.fill("#date", "2027-01-20"); p.wait_for_timeout(500)
+    ok("U13 the day panel closes after a date", not p.locator("#days").is_visible(), p.inner_text("#day-name"))
+    small = p.evaluate("""[...document.querySelectorAll('button,a,input')].filter(e=>e.offsetParent&&!e.closest('.maplibregl-ctrl')).map(e=>{const r=e.getBoundingClientRect(),a=getComputedStyle(e,'::after');
+      const g=a.content!=='none'&&a.position==='absolute'?-2*parseFloat(a.top):0; return [e.id||e.className,Math.round(r.width+(g?6:0)),Math.round(r.height+g)]}).filter(x=>x[0]!=='grip'&&x[0]!=='slider'&&(x[1]<44||x[2]<44))""")
+    ok("U13 touch targets of 44 px", not small, small)
+    p.fill("#q", "lou pascalou"); p.keyboard.press("Enter"); p.wait_for_timeout(1300); p.screenshot(path=OUT / "u13.png")
+    ok("U13 the search box is empty after a place", p.input_value("#q") == "", p.inner_text("#dopen"))
+    p.wait_for_timeout(600); p.reload(); p.wait_for_selector("#dname"); p.wait_for_timeout(900)
+    ok("U13 no box around the name", p.evaluate("getComputedStyle(document.querySelector('#dname')).outlineStyle") == "none")
+    ok("no console errors (user test)", not p.errs, p.errs[:3])
+
+
 def speed(b):
     for thr in (1, 4):
         p = page(b, hash_="#d=2026-06-15&t=12:00")
@@ -299,11 +397,23 @@ def speed(b):
     print("day table:", p.evaluate("(()=>{const t=performance.now();__app.M.day('2027-05-05');return performance.now()-t})()"), "ms; data ready, map ready:", p.evaluate("['data-ready','map-ready'].map(n=>Math.round(performance.getEntriesByName(n)[0].startTime))"), "ms")
 
 
+GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, speed)
+todo = ARGS[1:]
+if not todo:
+    run = lambda g: subprocess.Popen([sys.executable, __file__, str(OUT / g), "--browser", BROWSER, g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    bad = 0
+    for names in ([f.__name__ for f in GROUPS if f is not speed], ["speed"] if BROWSER == "chrome" else []):
+        for g, pr in [(g, run(g)) for g in names]:
+            text = pr.communicate()[0]
+            bad += pr.returncode != 0
+            print(f"== {g}\n{text}", flush=True)
+    srv.shutdown()
+    print("GROUPS WITH FAILURES:", bad)
+    sys.exit(bad > 0)
 with sync_playwright() as pw:
-    b = pw.chromium.launch(channel="chrome", args=["--use-angle=metal", "--enable-gpu"])
-    todo = sys.argv[2:]
-    for f in (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, speed):
-        if todo and f.__name__ not in todo:
+    b = pw.chromium.launch(channel="chrome", args=["--use-angle=metal", "--enable-gpu"]) if BROWSER == "chrome" else getattr(pw, BROWSER).launch()
+    for f in GROUPS:
+        if f.__name__ not in todo:
             continue
         try:
             f(b)
@@ -314,3 +424,4 @@ with sync_playwright() as pw:
     b.close()
 srv.shutdown()
 print("FAILED:", fails if fails else "none")
+sys.exit(bool(fails))

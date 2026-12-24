@@ -1067,7 +1067,9 @@ def main():
     areas = []
     for c, d in districts.items():
         w, s, e, n = xy_transform(TO_WGS, d).bounds
-        areas.append({"id": c, "name": f"{int(c[-2:])}e", "bbox": [round(v, 5) for v in (w, s, e, n)]})
+        line = max(getattr(d, "geoms", [d]), key=lambda g: g.area).simplify(5).exterior.coords
+        areas.append({"id": c, "name": f"{int(c[-2:])}e", "bbox": [round(v, 5) for v in (w, s, e, n)],
+                      "ring": [[round(q, 5) for q in TO_WGS(*xy[:2])] for xy in line]})
     data = {"generated": dt.date.today().isoformat(), "areas": areas, "venues": venues}
     file.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
     config.VENUE_POINTS.write_text(json.dumps(

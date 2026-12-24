@@ -23,23 +23,23 @@ export function longSunLimit(day) {
 
 /**
  * Number of sunny places at each step of the day.
- * use(i): place counts at all; open(i): Uint8Array with 1 where the opening filter lets it pass, or null; long: filter "1 h of sun".
+ * use(i): place counts at all; hours(i): row of hours.js or null; closed places do not count; long: filter "1 h of sun".
  */
-export function countSunny(day, { use, open = null, long = false, out = new Uint16Array(STEPS) }) {
+export function countSunny(day, { use, hours = null, long = false, out = new Uint16Array(STEPS) }) {
   out.fill(0);
   const limit = long ? longSunLimit(day) : null;
   for (let i = 0; i < day.model.n; i++) {
     if (!use(i)) continue;
-    const pass = open && open(i), x = i * STEPS, end = limit ? Math.min(day.k1, limit[i]) : day.k1;
-    for (let k = day.k0; k <= end; k++) if (day.codes[x + k] === SUN && (!pass || pass[k])) out[k]++;
+    const row = hours && hours(i), x = i * STEPS, end = limit ? Math.min(day.k1, limit[i]) : day.k1;
+    for (let k = day.k0; k <= end; k++) if (day.codes[x + k] === SUN && !(row && row[k] === 1 /* CLOSED */)) out[k]++;
   }
   return out;
 }
 
-/** Step ≥ from with the most sunny places, counted less when clouds are expected; -1 when there is none. sunshine(k): 0 to 1 or null. */
-export function bestStep(day, counts, from, sunshine) {
+/** Step from … to with the most sunny places, counted less when clouds are expected; -1 when there is none. sunshine(k): 0 to 1 or null. */
+export function bestStep(day, counts, from, sunshine, to = day.k1) {
   let best = -1, val = 0;
-  for (let k = Math.max(from, day.k0); k <= day.k1; k++) {
+  for (let k = Math.max(from, day.k0); k <= Math.min(to, day.k1); k++) {
     if (!counts[k]) continue;
     const s = sunshine(k), x = counts[k] * (s == null ? 1 : 0.15 + 0.85 * s);
     if (x > val) { val = x; best = k; }
@@ -54,6 +54,40 @@ export function kindMatches(v, kinds) {
 
 /** After sunset the list shows the sun of the next day. */
 export const isLate = (day, k) => day.el[k] < MIN_ELEVATION && k * STEP > day.noon;
+
+/** Clouds expected: the sun may reach a place, but it will hardly shine. The same limit as for the grey bars. */
+export const GREY = 0.35;
+export const isGrey = (w) => !!w && !w.night && w.sun < GREY;
+
+/** "61V Place de la Réunion" → "place de la Réunion" */
+export const streetOf = (addr) => (addr || '').replace(/^\d+\s?(?:(?:bis|ter|quater|[A-Z])\b)?,?\s*/i, '').replace(/^\p{Lu}(?=\p{Ll})/u, (c) => c.toLowerCase());
+
+/** Places below a finger, nearest first. near: [{i, d}] with d in pixels. One place when it is clearly the nearest, else all that could be meant. */
+export function tapChoice(near) {
+  const a = near.filter((q) => q.d <= 24).sort((x, y) => x.d - y.d);
+  return a.filter((q) => q === a[0] || (q.d <= 20 && q.d - a[0].d < 11)).map((q) => q.i);
+}
+
+/** Streets from the addresses of the places; places without address are left out. */
+export function streetIndex(venues) {
+  const m = new Map();
+  venues.forEach((v, i) => {
+    const name = streetOf(v.addr), key = plain(name);
+    if (!key) return;
+    if (!m.has(key)) m.set(key, { key, name, ids: [] });
+    m.get(key).ids.push(i);
+  });
+  return [...m.values()];
+}
+/** exact: the words are the whole name; others: every word begins a word of the name. Streets with many places first. */
+export function findStreets(streets, words) {
+  const q = words.join(' ').replace(/^bd /, 'boulevard ').replace(/^av /, 'avenue '), exact = [], others = [];
+  for (const s of streets) {
+    if (s.key === q) exact.push(s);
+    else if (q.length > 1 && q.split(' ').every((w) => ` ${s.key}`.includes(` ${w}`))) others.push(s);
+  }
+  return { exact, others: others.sort((a, b) => b.ids.length - a.ids.length) };
+}
 
 /** Text for the search: lower case, no accents, apostrophe and hyphen as space. */
 export const plain = (s) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/œ/g, 'oe').replace(/æ/g, 'ae').replace(/[’'-]/g, ' ');

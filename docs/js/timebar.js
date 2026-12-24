@@ -1,5 +1,6 @@
 // The time control: bars show how many places are sunny at each time; drag anywhere on it to set the time.
 import { STEP, STEPS } from './model.js';
+import { GREY } from './logic.js';
 
 export class TimeBar {
   /** onChange(minutes, final) */
@@ -69,7 +70,7 @@ export class TimeBar {
     for (let pass = 0; pass < 2; pass++) {
       c.fillStyle = pass ? '#ffc91f' : '#aebbdf';
       for (let k = k0; k <= k1; k++) {
-        if (!this.counts[k] || (this.cloud[k] >= 0.35) !== !!pass) continue;
+        if (!this.counts[k] || (this.cloud[k] >= GREY) !== !!pass) continue;
         const y = Math.max(2, (this.counts[k] / this.max) * (base - top - 2));
         c.fillRect(X(k) - bw / 2, base - y, bw + 0.3, y);
       }
