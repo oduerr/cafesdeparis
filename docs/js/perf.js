@@ -7,7 +7,7 @@
 // JS = all requestAnimationFrame callbacks of a frame. Timers and messages only show up under "Außerhalb der Bilder",
 // and only when they made a frame longer than 50 ms (Chrome).
 
-import { q, num, now, wait, raf, $, esc, fix, at, sorted, DAY, go, life, clock, awake, until, device, overlay, idle as rest, result } from './perf-util.js';
+import { q, num, now, wait, raf, $, esc, fix, at, sorted, DAY, go, life, clock, awake, until, forgetHeavy, device, overlay, idle as rest, result } from './perf-util.js';
 
 const realDpr = window.devicePixelRatio || 1;
 
@@ -123,9 +123,9 @@ async function course(f, title) {
     facts.push(['Karte bereit nach', `${fix(clock() - t, 0)} ms`], ['Bildfläche Karte', size(map.getCanvas())]);
     await wait(300);
     track(map.painter?.context?.gl);
-    say(`${title}: 1 von 5, Karte, Uhrzeit`);
+    say(`${title}: 1 von 6, Karte, Uhrzeit`);
     rows.push(await step('Karte: Uhrzeit', 3500 * f, drag, drop));
-    say(`${title}: 2 von 5, Karte, bewegen`);
+    say(`${title}: 2 von 6, Karte, bewegen`);
     const legs = [{ center: [place.lon + 0.004, place.lat + 0.0015] }, { center: [place.lon, place.lat], zoom: 14.6 }, { zoom: 16 }];
     let leg = -1;
     rows.push(await step('Karte: bewegen', 3500 * f, (x) => { const n = Math.min(2, Math.floor(x * 3)); if (n !== leg) { leg = n; map.easeTo({ ...legs[n], duration: (3500 * f) / 3, easing: (y) => y, essential: true }); } }));
@@ -134,6 +134,15 @@ async function course(f, title) {
   go(`#v=${encodeURIComponent(place.id).replace(/%2F/g, '/')}&d=${DAY}&t=13:00`);
   await until(() => $('#open3d'), 3000);
   await wait(500);
+  // the chair alone, before the graphics chip has anything to do with the scene
+  go(`${location.hash}&3d=chair`);
+  await until(() => app.view?.L, 6000);
+  await wait(400);
+  say(`${title}: 3 von 6, Stuhl allein, Uhrzeit`);
+  if (app.view) rows.push(await step('Stuhl allein: Uhrzeit', 3500 * f, drag, drop));
+  $('#v3close')?.click();
+  await until(() => !app.view && $('#open3d'), 3000);
+  await wait(400);
   say(`${title}: 3D öffnen`);
   const t = clock();
   $('#open3d').click();
@@ -155,7 +164,7 @@ async function course(f, title) {
       track(s.gl);
     }
     if (s && (!s.stats || s.stats.still)) { still = clock() - t; return true; }
-    return s === undefined || (!app.view && clock() - t > 1000);
+    return clock() - t > 1000 && (!app.view || app.view.mode !== 'top'); // closed, or changed to the chair
   }, 15000);
   await wait(80); if (rec) poll();
   const flight = rec?.frames || [], whose = rec?.who || {}; rec = null;
@@ -164,20 +173,21 @@ async function course(f, title) {
     if (flight.length > 2) rows.push(summary('3D: Anflug', flight, whose));
     facts.push(['3D geladen, Bild steht', `${fix(opened, 0)} ms, ${fix(still, 0)} ms`], ['Bildfläche 3D', size(scene.canvas || $('#v3top canvas'))], ['3D-Stufe nach dem Anflug', scene.stats?.level ?? '–']);
     track(scene.gl);
-    say(`${title}: 3 von 5, 3D drehen`);
+    say(`${title}: 4 von 6, 3D drehen`);
     const v = scene.getView();
-    rows.push(await step('3D: drehen', 3500 * f, (x) => scene.setView({ bearing: v.bearing + x * 300, pitch: v.pitch, distance: v.distance })));
-    say(`${title}: 4 von 5, 3D, Uhrzeit`);
+    rows.push(await step('3D: drehen', 3500 * f, (x) => app.view?.scene === scene && scene.setView({ bearing: v.bearing + x * 300, pitch: v.pitch, distance: v.distance })));
+    say(`${title}: 5 von 6, 3D, Uhrzeit`);
     rows.push(await step('3D: Uhrzeit', 3500 * f, drag, drop));
     untrack(scene.gl);
     const st = scene.stats;
     if (st) facts.push(['3D-Stufe am Ende', `${st.level}${st.steps?.length ? `, Schritte (Stufe, ms): ${st.steps.map((x) => x.join('/')).join('  ')}` : ', keine Schritte'}`]);
-  } else facts.push(['3D', 'ließ sich nicht öffnen']);
+    if (app.view?.scene !== scene) facts.push(['3D', 'hat sich während der Messung beendet (zu langsam)']);
+  } else facts.push(['3D', opened == null ? 'ließ sich nicht öffnen' : `hat sich nach ${fix(clock() - t, 0)} ms beendet (zu langsam)`]);
   if (!app.view) { $('#open3d')?.click(); await until(() => $('[data-m=chair]'), 5000); }
   $('[data-m=chair]')?.click();
   await wait(300);
-  say(`${title}: 5 von 5, Stuhl, Uhrzeit`);
-  if (app.view) rows.push(await step('Stuhl: Uhrzeit', 3500 * f, drag, drop));
+  say(`${title}: 6 von 6, Stuhl nach 3D, Uhrzeit`);
+  if (app.view) rows.push(await step('Stuhl nach 3D: Uhrzeit', 3500 * f, drag, drop));
   facts.push(['Bildfläche Stuhl', size($('#v3chair'))]);
   $('[data-m=top]')?.click(); // the next course starts with the same perspective
   $('#v3close')?.click();
@@ -193,6 +203,7 @@ async function measure() {
   box.innerHTML = '<p></p>';
   say('Gerät ansehen, bitte nicht berühren');
   let out;
+  const remember = forgetHeavy();
   const on = await awake(true);
   try {
     const gl = app.map?.painter?.context?.gl, dev = [...await device(gl, realDpr), ['Bildschirm bleibt an', on ? 'ja' : 'nicht möglich']], parts = [];
@@ -202,6 +213,7 @@ async function measure() {
     parts.push(await course(0.45, `Lauf 2 (kurz), Pixel x ${second}`));
     out = { dev, parts };
   } catch (e) { console.error(e); out = { dev: [['Fehler', String(e?.message || e)]], parts: [] }; }
+  remember();
   rec = null; gpu.clear();
   setDpr(num('dpr') || realDpr, num('dpr') != null);
   app.S.shadows = shadows;
@@ -229,7 +241,7 @@ function show(out) {
   result(box, { text, html, again: measure, shut: idle });
   window.__perf = { ...out, text };
 }
-const idle = () => rest(box, 'Etwa 40 Sekunden, bitte nicht berühren.', measure);
+const idle = () => rest(box, 'Etwa 50 Sekunden, bitte nicht berühren.', measure);
 
 export function start(a) {
   app = a;

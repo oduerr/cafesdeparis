@@ -6,7 +6,7 @@
 // its tasks. So nothing blocks: a pass of ten seconds is seen, named and shown, and the next step still comes.
 // Limits. A fence ends the render pass: a tile based chip must store and load the picture once more, so single groups cost
 // a little more than in real life. "ganz" = the whole frame with one fence at its end, "frei" = the scene runs by itself.
-import { q, num, now, wait, raf, $, fix, at, sorted, DAY, go, life, clock, awake, until, device, overlay, idle, result } from './perf-util.js';
+import { q, num, now, wait, raf, $, fix, at, sorted, DAY, go, life, clock, awake, until, forgetHeavy, device, overlay, idle, result } from './perf-util.js';
 
 const STEP_MS = 6000, GROUP_MS = 12000, ALL_MS = 42000;
 const realDpr = window.devicePixelRatio || 1;
@@ -248,6 +248,7 @@ async function measure() {
   const hides = life.hidden;
   box.className = 'log'; box.innerHTML = '<p></p><pre></pre>';
   say('Gerät ansehen, bitte nicht berühren');
+  const remember = forgetHeavy();
   const on = await awake(true);
   put(`Cafés de Paris, GPU-Messung ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`);
   put((await device(app.map?.painter?.context?.gl, realDpr)).map(([a, b]) => `${a}: ${b}`).join('\n'));
@@ -255,6 +256,7 @@ async function measure() {
   t0 = clock();
   try { await course(); } catch (e) { console.error(e); put(`\n!! Abbruch: ${e.message}`); }
   // back to normal
+  remember();
   const lostNow = !!T && lost();
   if (T) T.list = null; // from here on the calls go straight through; the scene is closed below
   holding = false;

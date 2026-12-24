@@ -156,21 +156,26 @@ export function drawChair(canvas, { curves: c, path, now, theme }) {
   const { w = canvas.clientWidth, h = canvas.clientHeight } = theme, dpr = Math.min(2, devicePixelRatio || 1);
   if (!w || !h) return null;
   if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
-  const g = canvas.getContext('2d'), L = layout(w, h, { path, curves: c, top: theme.top, bottom: theme.bottom, az: theme.hold ? null : now.az, camera: theme.camera });
+  const g = canvas.getContext('2d', { alpha: false }), L = layout(w, h, { path, curves: c, top: theme.top, bottom: theme.bottom, az: theme.hold ? null : now.az, camera: theme.camera });
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   // sky
   const d = clamp(now.el / 6, -1, 1), hi = clamp((now.el - 6) / 16, 0, 1);
   const tone = (t) => (d < 0 ? mix(t[1], t[0], -d) : mix(t[1], t[2], Math.max(d * 0.45, hi)));
   const sky = g.createLinearGradient(0, 0, 0, L.horizon);
   sky.addColorStop(0, theme.cloudy && d > 0 ? mix(DULL[0], DULL[0], 0) : tone(ZENITH)); sky.addColorStop(1, theme.cloudy && d > 0 ? mix(DULL[1], DULL[1], 0) : tone(LOW));
-  g.fillStyle = sky; g.fillRect(0, 0, w, h);
+  g.fillStyle = sky; g.fillRect(0, 0, w, L.horizon + 1); // the pavement covers the rest: large fills are what costs on a phone
   const sx = L.X(now.az), sy = L.Y(now.el), lit = now.state === 'sun', up = now.state !== 'night';
   if (up && !theme.cloudy) {
-    const glow = g.createRadialGradient(sx, sy, 0, sx, sy, Math.max(w, h) * 0.42);
+    const far = Math.max(w, h) * 0.42, glow = g.createRadialGradient(sx, sy, 0, sx, sy, far), x0 = Math.max(0, sx - far), y0 = Math.max(0, sy - far);
     glow.addColorStop(0, 'rgba(255,244,200,.85)'); glow.addColorStop(0.25, 'rgba(255,236,170,.32)'); glow.addColorStop(1, 'rgba(255,236,170,0)');
-    g.fillStyle = glow; g.fillRect(0, 0, w, h);
+    g.fillStyle = glow; g.fillRect(x0, y0, Math.min(w, sx + far) - x0, Math.min(L.horizon, sy + far) - y0);
   }
-  g.drawImage(backdrop((theme.cache ||= {}), c, L, dpr, theme.leaves), L.X(AZ_MIN), 0, (AZ_MAX - AZ_MIN) * L.hx, h);
+  // the street: drawn once, then only the visible part is copied, pixel for pixel
+  const street = backdrop((theme.cache ||= {}), c, L, dpr, theme.leaves), cut = clamp(Math.round(-L.X(AZ_MIN) * dpr), 0, Math.max(0, street.width - canvas.width));
+  const wide = Math.min(canvas.width, street.width), high = Math.min(canvas.height, Math.ceil((L.horizon + 1) * dpr));
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.drawImage(street, cut, 0, wide, high, 0, 0, wide, high);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
   // pavement
   const floor = g.createLinearGradient(0, L.horizon, 0, h);
   floor.addColorStop(0, '#b9b4ac'); floor.addColorStop(1, '#dcd6ca');

@@ -675,7 +675,7 @@ function onHistory(e) {
 }
 // Did the browser end the page while the 3D scene was open (memory)? Then the address must not open it again.
 let crashed = false;
-try { crashed = !!sessionStorage.getItem('scene3d'); sessionStorage.removeItem('scene3d'); } catch { /* private mode */ }
+try { crashed = !!sessionStorage.getItem('scene3d'); sessionStorage.removeItem('scene3d'); if (crashed) sessionStorage.setItem('heavy3d', +sessionStorage.getItem('heavy3d') + 1); } catch { /* private mode */ }
 const readView = () => {
   const view = { 1: 'top', chair: 'chair' }[new URLSearchParams(location.hash.slice(1)).get('3d')] || '';
   if (view !== 'top' || !crashed) return view;
@@ -716,7 +716,7 @@ async function openView({ push = true, mode = S.mode } = {}) {
   S.v3 = mode;
   view = new m.View3D(el, {
     model: M, base: document.baseURI, mode, onTime: setTime, onClose: closeView,
-    onMode: (x) => { S.v3 = S.mode = x; saveHash(); },
+    onMode: (x, again) => { S.v3 = S.mode = x; saveHash(); if (again) hush(); },
     onFail: (e) => {
       S.mode = 'chair';
       if (/too slow/.test(e?.message ?? e)) { view.setMode('chair'); toast(t('heavy3d'), 7000); return; } // the view stays open
@@ -828,10 +828,11 @@ function locate() {
 }
 
 let toastTimer;
+const hush = () => { clearTimeout(toastTimer); $('toast').classList.remove('on'); };
 function toast(s, ms = 3200) {
   $('toast').textContent = s; $('toast').classList.add('on');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $('toast').classList.remove('on'), ms);
+  toastTimer = setTimeout(hush, ms);
 }
 
 // ---------- texts that do not change with the time ----------

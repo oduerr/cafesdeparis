@@ -27,14 +27,18 @@ export function pathOf(D, i) {
 // This mark stays only then (or after a tab was ended in the background); app.js opens the chair view instead.
 const running = (on) => { try { if (on) sessionStorage.setItem('scene3d', '1'); else sessionStorage.removeItem('scene3d'); } catch { /* private mode */ } };
 globalThis.addEventListener?.('pagehide', () => running(false));
+// How often the scene was too much for this device in this session (app.js counts a crash). 1: the next try is the lightest one; 2: only when somebody asks for it.
+let times = 0;
+const heavy = (more = 0) => { try { times = Math.max(times, +sessionStorage.getItem('heavy3d')) + more; if (more) sessionStorage.setItem('heavy3d', times); } catch { times += more; } return times; };
 
 export class View3D {
-  /** el: the empty section; onTime(min, final), onClose(), onFail(reason), onMode(mode) */
+  /** el: the empty section; onTime(min, final), onClose(), onFail(reason), onMode(mode, again): again = not the first perspective of this view */
   constructor(el, { model, base, mode, onTime, onClose, onFail, onMode }) {
     Object.assign(this, { el, model, base, mode, onTime, onClose, onFail, onMode, dead: false, scene: null, i: -1 });
     el.innerHTML = `<div id="v3stage"><div id="v3top"></div><canvas id="v3chair" role="img"></canvas><p id="v3wait" role="status"></p></div>`
       + `<div id="v3head"><div><h2 id="v3name" tabindex="-1"></h2><p id="v3state" class="verdict"></p></div><button type="button" id="v3close" aria-label="${t('close3d')}" title="${t('close3d')}">${ICONS.close}</button></div>`
-      + `<div id="v3mode" role="group" aria-label="${t('perspective')}"><button type="button" data-m="top">${t('fromTop')}</button><button type="button" data-m="chair">${t('fromChair')}</button></div>`;
+      + `<div id="v3mode" role="group" aria-label="${t('perspective')}"><button type="button" data-m="top">${t('fromTop')}</button><button type="button" data-m="chair">${t('fromChair')}</button></div>`
+      + '<div id="v3note" role="status" hidden></div>';
     this.$ = (id) => el.querySelector(`#${id}`);
     this.$('v3close').onclick = () => this.onClose();
     this.$('v3mode').onclick = (e) => { const b = e.target.closest('[data-m]'); if (b) this.setMode(b.dataset.m); };
@@ -75,16 +79,32 @@ export class View3D {
     step();
   }
 
-  setMode(mode) {
+  /** force: from above although it was too much twice */
+  setMode(mode, force = false) {
+    const again = !!this.shown, ask = mode === 'top' && !force && !this.scene && !this.starting && heavy() > 1;
+    this.shown = true;
+    if (ask) mode = 'chair';
     this.mode = mode;
-    this.onMode(mode);
+    this.onMode(mode, again);
+    this.note(ask && again);
     for (const b of this.$('v3mode').children) b.setAttribute('aria-pressed', String(b.dataset.m === mode));
     this.$('v3top').hidden = mode !== 'top';
     this.canvas.hidden = mode !== 'chair';
     this.room = null;
     this.wait(mode === 'top' && !this.scene);
     if (mode === 'top') this.startScene();
-    this.draw();
+    this.draw();         // gives the scene the newest path and sun
+    this.rest();
+  }
+  /** Nobody sees the scene while the chair is open: it must not work then. */
+  rest() { if (this.mode === 'top') this.scene?.resume?.(); else this.scene?.pause?.(); }
+
+  /** Near the switch: why the view from above does not start by itself, and a way to try it all the same. */
+  note(on) {
+    const n = this.$('v3note');
+    n.hidden = !on;
+    n.innerHTML = on ? `<p>${t('tooMuch')}</p><button type="button">${t('tryAnyway')}</button>` : '';
+    if (on) n.lastChild.onclick = () => { this.$('v3mode').firstChild.focus({ preventScroll: true }); this.setMode('top', true); };
   }
 
   wait(on) { const w = this.$('v3wait'); w.textContent = on ? t('loading3d') : ''; w.hidden = !on; }
@@ -98,7 +118,7 @@ export class View3D {
       const [points, { openScene }] = await Promise.all([loadPoints(new URL('data/points.json', this.base), this.model.meta.ids), import('./scene3d.js')]);
       if (this.dead || this.starting !== turn) return;
       const free = this.free();
-      scene = await openScene(this.$('v3top'), { tilesUrl: new URL('tiles/', this.base).href, lat: v.lat, lon: v.lon, points: points[i], reducedMotion: this.reduced, bare: !this.now.D.leaves, label: `${t('open3d')}: ${v.name}`, padding: { top: free.top + 18, bottom: free.bottom + 14 } }); // the hours stand outside of the arc
+      scene = await openScene(this.$('v3top'), { tilesUrl: new URL('tiles/', this.base).href, lat: v.lat, lon: v.lon, points: points[i], reducedMotion: this.reduced, bare: !this.now.D.leaves, ...(heavy() && { level: 3 }), label: `${t('open3d')}: ${v.name}`, padding: { top: free.top + 18, bottom: free.bottom + 14 } }); // the hours stand outside of the arc
     } catch (e) {
       if (this.dead || this.starting !== turn) return;
       console.warn('3D view:', e);
@@ -114,9 +134,10 @@ export class View3D {
     scene.onError((e) => { if (this.scene === scene) { this.stopScene(); this.lost(e); } });
     this.wait(false);
     this.draw();
+    if (this.mode !== 'top') this.rest();
   }
   /** Somebody who sits on the chair does not need the scene; else the app closes the view with a message. */
-  lost(e) { if (this.mode === 'top') this.onFail(e); }
+  lost(e) { if (/too slow/.test(e?.message ?? e)) heavy(1); if (this.mode === 'top') this.onFail(e); }
   stopScene() { running(false); this.starting = null; const s = this.scene; this.scene = null; s?.destroy(); }
 
   /** Called in every frame of the app. now: {D, i, k, az, el, grey, isToday, text} */
@@ -153,7 +174,11 @@ export class View3D {
       this.scene.setSun({ az: n.az, el: n.el, state });
       return;
     }
-    this.room ||= { ...this.free(), w: this.canvas.clientWidth, h: this.canvas.clientHeight }; // kept: reading it in each frame forces a layout
+    if (!this.room) { // kept: reading it in each frame forces a layout
+      const { clientWidth: w, clientHeight: h } = this.canvas, r = this.room = { ...this.free(), w, h }, of = `${i}|${w}|${h}`;
+      if (this.high?.of === of) r.top = Math.max(r.top, this.high.top); // a text with one line less must not move and paint the whole street again
+      this.high = { of, top: r.top };
+    }
     Object.assign(this.theme, this.room, { leaves: D.leaves, cloudy: n.grey(D, k), words: [t('east'), t('south'), t('west')] });
     this.L = drawChair(this.canvas, { curves: this.curves, path: this.path, now: { az: n.az, el: n.el, state }, theme: gliding ? { ...this.theme, hold: true } : this.theme });
     if (this.L && !this.theme.hold && !gliding) this.theme.camera = this.L.mid;

@@ -24,6 +24,13 @@ document.addEventListener('visibilitychange', () => {
 export async function awake(on) { wanted = on; if (on) await ask(); else { try { await lock?.release(); } catch { /* already gone */ } lock = null; } return !!lock; }
 export async function until(test, ms) { const t = clock(); while (!test()) { if (clock() - t > ms) return false; await wait(30); } return true; }
 
+/** The course must run although the scene was too much for the device before; what the app remembers comes back afterwards. */
+export function forgetHeavy() {
+  let old = null;
+  try { old = sessionStorage.getItem('heavy3d'); sessionStorage.removeItem('heavy3d'); } catch { /* private mode */ }
+  return () => { try { if (old) sessionStorage.setItem('heavy3d', old); else sessionStorage.removeItem('heavy3d'); } catch { /* private mode */ } };
+}
+
 // ---------- device ----------
 function gpuName(gl) {
   if (!gl) return 'kein WebGL';
@@ -35,6 +42,16 @@ async function refresh() {
   await new Promise((done) => { const f = (ts) => { t.push(ts); if (t.length < 50) raf(f); else done(); }; raf(f); });
   return 1000 / at(sorted(t.slice(1).map((x, i) => x - t[i])), 0.5);
 }
+/** Which version is this? The short git id of a file as it was loaded (git log --find-object=<id>), and its date on the server. */
+async function version(file) {
+  try {
+    const r = await fetch(new URL(`js/${file}`, document.baseURI), { cache: 'force-cache' }), body = new Uint8Array(await r.arrayBuffer()), d = Date.parse(r.headers.get('last-modified'));
+    const head = new TextEncoder().encode(`blob ${body.length}\0`), all = new Uint8Array(head.length + body.length);
+    all.set(head); all.set(body, head.length);
+    const id = crypto.subtle ? [...new Uint8Array(await crypto.subtle.digest('SHA-1', all))].slice(0, 4).map((x) => x.toString(16).padStart(2, '0')).join('').slice(0, 7) : `${body.length} Bytes`;
+    return `${file} ${id}${d ? ` (${new Date(d).toISOString().slice(0, 16).replace('T', ' ')} UTC)` : ''}`;
+  } catch { return `${file} ?`; }
+}
 export async function device(gl, dpr) {
   let agent = navigator.userAgent;
   try {
@@ -43,7 +60,7 @@ export async function device(gl, dpr) {
   } catch { /* not Chrome */ }
   let power = '';
   try { const b = await navigator.getBattery(); power = `${Math.round(b.level * 100)} %, ${b.charging ? 'lädt' : 'lädt nicht'}`; } catch { /* not Chrome */ }
-  return [['Browser', agent], ['Grafik', gpuName(gl)], ['Bildfrequenz in Ruhe', `${fix(await refresh(), 0)} Hz`], ['Fenster', `${innerWidth} x ${innerHeight}, devicePixelRatio ${dpr}`],
+  return [['Version', (await Promise.all(['scene3d.js', 'app.js'].map(version))).join(', ')], ['Browser', agent], ['Grafik', gpuName(gl)], ['Bildfrequenz in Ruhe', `${fix(await refresh(), 0)} Hz`], ['Fenster', `${innerWidth} x ${innerHeight}, devicePixelRatio ${dpr}`],
     ['Kerne, Speicher', `${navigator.hardwareConcurrency ?? '?'}, ${navigator.deviceMemory ? `${navigator.deviceMemory} GB` : 'unbekannt'}`],
     ['Akku', power], ['Weniger Bewegung', matchMedia('(prefers-reduced-motion: reduce)').matches ? 'ja' : 'nein'], ['Schalter', location.search]].filter((x) => x[1]);
 }
