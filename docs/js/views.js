@@ -4,12 +4,14 @@ import { STEP, STEPS, SHADE, PARTIAL, TREE, SUN, SET } from './model.js';
 import { stateSvg, ICONS } from './icons.js';
 import { hhmm, dayDate } from './time.js';
 import { sky } from './weather.js';
-import { UNKNOWN, CLOSED, ALWAYS } from './hours.js';
+import { UNKNOWN, CLOSED, ALWAYS, HOLIDAY } from './hours.js';
 
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
-export const kindName = (v) => t(`kinds.${['cafe', 'bar', 'pub', 'restaurant', 'square'].includes(v.kind) ? v.kind : 'other'}`);
+export const kindName = (v) => t(`kinds.${['cafe', 'bar', 'pub', 'restaurant', 'square', 'park'].includes(v.kind) ? v.kind : 'other'}`);
+/** Squares and parks: open ground, no terrace. */
+export const isGround = (v) => v.kind === 'square' || v.kind === 'park';
 export const outOfSeason = (v, day) => {
   const m = +day.slice(5, 7);
   return !!v.terraces?.length && v.terraces.every((x) => x.season && (m < x.season[0] || m > x.season[1]));
@@ -20,9 +22,11 @@ export function hoursText(H, v, i, k) {
   const s = H.at(i, k);
   if (s === ALWAYS) return t('alwaysOpen');
   if (s === UNKNOWN) return t('unknown');
+  if (s === HOLIDAY) return t('holiday');
   const e = H.until(i, k);
   if (s === CLOSED) return e >= 1440 || H.at(i, e / STEP) === UNKNOWN ? t('closed') : `${t('closed')}, ${t('opensAt', { t: hhmm(e) })}`;
-  return e >= 1440 ? t('openLate') : t('openUntil', { t: hhmm(e) });
+  if (e >= 1440) return H.pastMidnight(i) ? t('openLate') : t('openUntil', { t: '24:00' });
+  return t('openUntil', { t: hhmm(e) });
 }
 
 /** Sun over the day as a CSS gradient. */
@@ -32,36 +36,39 @@ function strip(D, i) {
   return stops.length ? `background-image:linear-gradient(90deg,${stops.join(',')})` : '';
 }
 
-export function rowHtml(v, i, D, k, H, dist) {
-  const code = D.code(i, k), off = outOfSeason(v, D.day);
-  const next = code === SUN ? D.sunnyUntil(i, k) : D.sunnyFrom(i, k);
+/** D, k: day and step for the sun; kh: step for the opening hours (they differ after sunset). */
+export function rowHtml(v, i, D, k, H, dist, kh = k) {
+  const code = D.code(i, k), gap = code !== SUN && D.good[i * STEPS + k], off = outOfSeason(v, D.day);
+  const next = code === SUN || gap ? D.sunnyUntil(i, k) : D.sunnyFrom(i, k);
   let a, b = '';
   if (code === SUN) { a = t('until', { t: hhmm(next * STEP) }); b = t('sunRest', { d: duration((next - k) * STEP) }); }
-  else if (next >= 0 && D.good[i * STEPS + k] === 0) { a = t('from', { t: hhmm(next * STEP) }); b = t('sunFor', { d: duration((D.sunnyUntil(i, next) - next) * STEP) }); }
+  else if (gap) { a = t('until', { t: hhmm(next * STEP) }); b = t('gapRow'); }
+  else if (next >= 0) { a = t('from', { t: hhmm(next * STEP) }); b = t('sunFor', { d: duration((D.sunnyUntil(i, next) - next) * STEP) }); }
   else if (code === PARTIAL) a = t('partRow');
   else if (code === TREE) a = t(D.leaves ? 'treeRow' : 'lightRow');
   else a = t('noSun');
-  const mt = [v.kind !== 'other' && kindName(v), off ? t('offShort') : H && hoursText(H, v, i, k), dist == null ? v.addr : distance(dist)].filter(Boolean).map(esc).join(' · ');
+  const mt = [v.kind !== 'other' && kindName(v), off ? t('offShort') : hoursText(H, v, i, kh), dist == null ? v.addr : distance(dist)].filter(Boolean).map(esc).join(' · ');
   return `<li><button class="row${next < 0 && code !== SUN ? ' dim' : ''}" type="button" data-i="${i}">${stateSvg(code).replace('aria-hidden="true"', `role="img" aria-label="${esc(stateName(code, D.leaves))}"`)}`
-    + `<span><span class="nm">${esc(v.name)}</span><span class="mt" style="display:block">${mt}</span></span>`
+    + `<span><span class="nm">${esc(v.name)}${v.unsure ? ` <span class="q" role="img" aria-label="${t('unsureShort')}" title="${t('unsureShort')}">?</span>` : ''}</span><span class="mt" style="display:block">${mt}</span></span>`
     + `<span class="rt"><b>${a}</b>${b ? `<small>${b}</small>` : ''}</span><span class="strip" style="${strip(D, i)}"></span></button></li>`;
 }
 
-export function verdict(D, i, k) {
+export function verdict(D, i, k, isToday = false) {
   const code = D.code(i, k), next = D.sunnyFrom(i, k);
   if (code === SUN) return t('sunUntil', { t: hhmm(D.sunnyUntil(i, k) * STEP) });
-  if (next >= 0 && next > k) return t(code === PARTIAL ? 'sunFromPart' : 'sunFrom', { t: hhmm(next * STEP) });
+  if (next === k) return t('gap', { t: hhmm(D.sunnyUntil(i, k) * STEP) }); // a closed gap of up to 10 minutes
+  if (next > k) return t(code === PARTIAL ? 'sunFromPart' : 'sunFrom', { t: hhmm(next * STEP) });
   if (code === PARTIAL || (code === TREE && !D.leaves)) return stateName(code, D.leaves);
-  return D.sunnyFrom(i, 0) < 0 ? t('noneDay') : t('noMore');
+  return D.sunnyFrom(i, 0) < 0 ? t('noneDay') : t(isToday ? 'noMore' : 'noMoreDay');
 }
 
-export function detailHead(v, i, D, k) {
+export function detailHead(v, i, D, k, isToday) {
   return `<div class="dhead"><button class="icb" id="back" type="button" aria-label="${t('back')}">${ICONS.back}</button>`
     + `<h2 class="big" id="dname" tabindex="-1">${esc(v.name)}</h2>`
     + `<button class="icb" id="share" type="button" aria-label="${t('share')}">${ICONS.share}</button></div>`
-    + `<p class="verdict" id="verdict">${verdictHtml(D, i, k)}</p>`;
+    + `<p class="verdict" id="verdict">${verdictHtml(D, i, k, isToday)}</p>`;
 }
-export const verdictHtml = (D, i, k) => `${stateSvg(D.code(i, k))}<span>${esc(verdict(D, i, k))}</span>`;
+export const verdictHtml = (D, i, k, isToday) => `${stateSvg(D.code(i, k))}<span>${esc(verdict(D, i, k, isToday))}</span>`;
 
 export function sunBar(D, i) {
   const { k0, k1 } = D;
@@ -93,11 +100,12 @@ const periodsText = (D, i) => {
   return p.length ? p.map((x) => `${hhmm(x.from)}–${hhmm(x.to)}`).join(', ') : t('noPeriods');
 };
 
-export function weatherHtml(w, past, failed) {
-  if (failed) return t('wxFail');
+export function weatherHtml(w, past, state) {
+  if (state === 'loading' && !past) return t('wxLoading');
+  if (state === 'failed') return t('wxFail');
   if (past) return t('wxPast');
   if (!w) return t('wxNone');
-  return `${t('wxDetail', { sky: cap(t(`sky.${sky(w)}`)), t: temp(w.temp), n: Math.round(w.sun * 60) })}${w.days > 7 ? ` <small>${t('wxTrend')}</small>` : ''}`;
+  return `${t(w.night ? 'wxNight' : 'wxDetail', { sky: cap(t(`sky.${sky(w)}`)), t: temp(w.temp), n: Math.round(w.sun * 60) })}${w.days > 7 ? ` <small>${t('wxTrend')}</small>` : ''}`;
 }
 
 export function detailBody(v, i, D, k, H, dist, refName) {
@@ -109,11 +117,12 @@ export function detailBody(v, i, D, k, H, dist, refName) {
   const dl = [
     [t('periods'), per.length ? per.map((p) => `${hhmm(p.from)}–${hhmm(p.to)} (${duration(p.to - p.from)})`).join('<br>') : t('noPeriods')],
     [t('weather'), '<span id="dwx"></span>'],
-    (ter.length || v.src === 'osm') && v.kind !== 'square' && [t('terrace'), ter.map((x) => `${esc(t(`terraces.${x.type}`))}${off(x) ? `<small>${t('offSeason')}</small>` : ''}`).join('<br>') + (v.src === 'osm' ? `<small id="guess">${t('guess')}</small>` : '')],
+    (ter.length || v.src === 'osm') && !isGround(v) && [t('terrace'), ter.map((x) => `${esc(t(`terraces.${x.type}`))}${off(x) ? `<small>${t('offSeason')}</small>` : ''}`).join('<br>') + (v.src === 'osm' ? `<small id="guess">${t('guess')}</small>` : '')],
+    v.kind === 'park' && [t('ground'), t('groundPark')],
     [t('hours'), `<span id="dopen">${esc(cap(hoursText(H, v, i, k)))}</span>${v.hours ? `<small>${esc(v.hours.replace(/([;,])(?=\S)/g, '$1 '))}</small>` : ''}`],
     v.addr && [t('address'), `${esc(v.addr)}${v.arr ? `, 750${String(v.arr).padStart(2, '0')} Paris` : ''}`],
   ].filter(Boolean);
-  return `<div class="det"><h3 class="vh">${t('dayBar')}</h3>${sunBar(D, i)}<p class="note" style="padding-inline:0" id="dpoints"></p>`
+  return `<div class="det"><h3 class="vh">${t('dayBar')}</h3>${sunBar(D, i)}<p class="note" style="padding-inline:0" id="dpoints"></p>${v.unsure ? `<p class="warn" id="unsure">${t('unsure')}</p>` : ''}`
     + `<dl>${dl.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('')}</dl>`
     + (dist == null ? '' : `<p class="note" style="padding-inline:0">${distance(dist)} ${esc(refName)}, ${t('walk', { m: duration(Math.max(1, Math.round((dist * 1.25) / 78))) })}</p>`)
     + `<p class="links"><a href="https://www.google.com/maps/dir/?api=1&travelmode=walking&destination=${+v.lat},${+v.lon}" target="_blank" rel="noopener noreferrer">${t('route')}</a>`

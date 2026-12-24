@@ -38,8 +38,8 @@ export class Sheet {
     const again = () => this.set(this.pos);
     addEventListener('resize', again);
     this.wide.addEventListener('change', again);
-    new ResizeObserver(again).observe(head);
-    new ResizeObserver(() => { document.documentElement.style.setProperty('--dock', `${dock.offsetHeight}px`); again(); }).observe(dock);
+    new ResizeObserver(() => this.set(this.pos, true)).observe(head); // quiet: a new text in the head is no new view, else the two call each other for ever
+    new ResizeObserver(() => { document.documentElement.style.setProperty('--dock', `${dock.offsetHeight}px`); this.set(this.pos, this.dockH === dock.offsetHeight); this.dockH = dock.offsetHeight; }).observe(dock);
   }
 
   heights() {
@@ -50,13 +50,14 @@ export class Sheet {
 
   px(h) { document.documentElement.style.setProperty('--sheet', `${Math.round(h)}px`); }
 
-  set(pos) {
+  set(pos, quiet) {
     this.pos = pos;
     if (!this.wide.matches) this.px(this.heights()[pos]);
     document.body.classList.toggle('full', !this.wide.matches && pos === 'full');
     this.scroll.inert = !this.wide.matches && pos === 'peek';
     this.grip.setAttribute('aria-expanded', String(pos !== 'peek'));
-    this.onResize?.();
+    this.onPos?.(pos);
+    if (!quiet) this.onResize?.();
   }
 
   /** The part of the map that nothing covers, as padding. */

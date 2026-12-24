@@ -1,5 +1,7 @@
 """Real tasks, keyboard, failures and speed in Chrome. .venv/bin/python tools/check_tasks.py OUTDIR"""
 import functools
+import json
+import re
 import http.server
 import sys
 import threading
@@ -29,7 +31,7 @@ def ok(name, cond, info=""):
         fails.append(name)
 
 
-def page(b, w=390, h=844, lang="de-DE", hash_="", wait=True, init=None, block=None, **kw):
+def page(b, w=390, h=844, lang="de-DE", hash_="", wait=True, init=None, block=None, prep=None, **kw):
     cx = b.new_context(viewport={"width": w, "height": h}, device_scale_factor=2 if w < 900 else 1, locale=lang, has_touch=w < 900, is_mobile=w < 900, timezone_id="Asia/Tokyo", **kw)
     cx.set_default_timeout(8000)
     p = cx.new_page()
@@ -40,6 +42,8 @@ def page(b, w=390, h=844, lang="de-DE", hash_="", wait=True, init=None, block=No
         p.add_init_script(init)
     if block:
         p.route(block, lambda r: r.abort())
+    if prep:
+        prep(p)
     p.goto(BASE + hash_)
     if wait:
         p.wait_for_function("window.__app && __app.codes", timeout=25000)
@@ -144,7 +148,7 @@ def failures(b):
 def various(b):
     p = page(b, geolocation={"longitude": 2.3835, "latitude": 48.8665}, permissions=["geolocation"]); p.click("#locate"); p.wait_for_timeout(1500)
     row = p.locator("#list .row >> nth=0").inner_text().replace("\n", " | ")
-    ok("location gives distances", " m" in row, row)
+    ok("location gives distances", "\u00a0m" in row, row)
     sent = []
     p.on("request", lambda r: sent.append(r.url)); p.reload(); p.wait_for_timeout(1500); p.click("#locate"); p.wait_for_timeout(1500)
     ok("the location is not sent", not [u for u in sent if "2.3835" in u or "48.8665" in u], f"{len(sent)} requests")
@@ -152,6 +156,132 @@ def various(b):
     ok("reduced motion: the map jumps", not p.evaluate("__app.map.isMoving()"))
     p = page(b, hash_="#t=20:00"); p.screenshot(path=OUT / "night.png"); ok("night", "Horizont" in p.evaluate(head), p.inner_text("#head").replace("\n", " | "))
     p = page(b, hash_="#t=16:40"); p.screenshot(path=OUT / "lowsun.png")
+
+
+def regressions(b):
+    """Bugs of the review of 24 December 2026; the numbers are those of the review."""
+    # 1, 2
+    p = page(b, 360, 640, hash_="#d=2026-12-26&t=12:00")
+    p.evaluate("__app.map.jumpTo({center:[2.38891,48.86638],zoom:17.136})"); p.wait_for_timeout(1200)
+    loop = p.evaluate("""async () => { let n=0; const f=__app.map.unproject; const o=new MutationObserver(m=>n+=m.length);
+      o.observe(document.getElementById('list'),{childList:true}); const c=new MutationObserver(m=>n+=m.length); c.observe(document.documentElement,{attributes:true,attributeFilter:['style']});
+      await new Promise(r=>setTimeout(r,2500)); return n }""")
+    ok("1 no layout loop at peek", loop < 8, f"{loop} changes in 2.5 s")
+    p = page(b, hash_="#d=2026-06-15&t=17:00")
+    p.click("#grip"); p.wait_for_timeout(700); p.click("#more"); p.wait_for_timeout(1200)
+    ok("2 'Mehr zeigen' stays", p.locator("#list .row").count() == 90, p.locator("#list .row").count())
+    ok("23 grip label", p.get_attribute("#grip", "aria-label") == "Liste schließen", p.get_attribute("#grip", "aria-label"))
+    # 3
+    p = page(b, hash_="#d=2026-12-26&t=20:00")
+    p.click("[data-all]") if p.locator("[data-all]").count() else p.evaluate("__app.map.jumpTo({center:[2.389,48.863],zoom:11.5})")
+    p.wait_for_timeout(900); p.click("[data-f=open]"); p.wait_for_function("__app.H.done===__app.M.n"); p.wait_for_timeout(500)
+    ok("3 open at 20:00 after sunset", "geschlossen" not in p.inner_text("#list") and "nächsten Tag" in p.inner_text("#note") and "unbekannt" in p.inner_text("#note"), p.inner_text("#note"))
+    # 4
+    p = page(b, hash_="#d=2026-12-26&t=12:00")
+    a = p.evaluate("getComputedStyle(document.body)&&document.querySelector('#slider').getAttribute('aria-valuetext')")
+    p.click("[data-f=long]"); p.wait_for_timeout(500)
+    h, v = p.evaluate(head), p.get_attribute("#slider", "aria-valuetext")
+    num = lambda s: (re.search(r"Kein|Ein |\d+", s.split(", ")[-1]) or [""])[0]
+    ok("4 bar and headline agree with '1 h of sun'", num(h) == num(v) and num(h) != "", f"{a} -> {v} / {h}")
+    # 6
+    p = page(b, hash_="#d=2026-12-25&t=12:00"); p.click("[data-f=open]"); p.wait_for_function("__app.H.done===__app.M.n"); p.wait_for_timeout(400)
+    ok("6 25 December", "Feiertag" in p.inner_text("#note"), p.inner_text("#note"))
+    p.screenshot(path=OUT / "holiday.png")
+    # 8: the tile server never answers
+    p = page(b, wait=False, prep=lambda p: p.route("**/tiles.openfreemap.org/**", lambda r: None))
+    p.wait_for_timeout(3500)
+    ok("8 markers and shadows while the tiles hang", p.evaluate("!!__app.codes && !!window.__shadow && __shadow.stats.ready"), p.evaluate("__shadow?.stats"))
+    p.screenshot(path=OUT / "hang.png")
+    # 12
+    p = page(b, 1440, 900, hash_="#d=2026-12-26&t=22:00")
+    p.focus("#head .cta"); p.evaluate("__app.setTime(1310, true)"); p.wait_for_timeout(400)
+    ok("12 the button keeps the focus", p.evaluate("document.activeElement.className") == "cta")
+    p.keyboard.press("Enter"); p.wait_for_timeout(500)
+    ok("12 after it is gone the headline has it", "big" in p.evaluate("document.activeElement.className"), p.evaluate("document.activeElement.outerHTML.slice(0,60)"))
+    # 13
+    p = page(b, init="navigator.geolocation.getCurrentPosition=(f)=>setTimeout(()=>f({coords:{longitude:2.3835,latitude:48.8665}}),1500)")
+    p.click("#locate"); p.click("#list .row >> nth=0"); p.wait_for_timeout(2300)
+    ok("13 a late position leaves the place open", p.locator("#dname").count() == 1)
+    # 14, 15: first try fails
+    seen = {"oh": 0, "meta": 0}
+
+    def once(key):
+        def f(r):
+            seen[key] += 1
+            r.abort() if seen[key] == 1 else r.continue_()
+        return f
+
+    p = page(b, prep=lambda p: (p.route("**/opening_hours.min.mjs*", once("oh")), p.route("**/tiles/meta.json", once("meta"))))
+    p.wait_for_timeout(5500); p.evaluate("document.dispatchEvent(new Event('visibilitychange'))"); p.wait_for_timeout(1500)
+    ok("14 opening hours load at the second try", p.evaluate("__app.H.done===__app.M.n") and seen["oh"] >= 2, seen)
+    ok("15 shadows load at the second try", p.evaluate("__shadow.stats.ready") and seen["meta"] >= 2)
+    # 16
+    p = page(b, init="window.__n=0; const r=history.replaceState; history.replaceState=function(...a){ if(++window.__n>100) throw new DOMException('SecurityError'); return r.apply(this,a) }")
+    for i in range(160):
+        p.evaluate(f"__app.setTime({600 + i % 60 * 5}, true)")
+    p.wait_for_timeout(700)
+    ok("16 few history writes", p.evaluate("__n") < 40 and not p.errs, f"{p.evaluate('__n')} for 160 changes")
+    # 20
+    p = page(b, wait=False, init="HTMLCanvasElement.prototype.getContext=(o=>function(t,...a){return /webgl/.test(t)?null:o.call(this,t,...a)})(HTMLCanvasElement.prototype.getContext)"); p.wait_for_timeout(1200)
+    p.fill("#q", "gambetta"); p.keyboard.press("Enter"); p.wait_for_timeout(500)
+    ok("20 without WebGL the search sorts the list", "\u00a0m" in p.locator("#list .row >> nth=0").inner_text(), p.locator("#list .row >> nth=0").inner_text().replace("\n", " | "))
+    # 21
+    p = page(b, prep=lambda p: p.clock.install(time="2026-12-26T22:58:00Z"), hash_="#d=2026-12-27&t=12:00")
+    x = p.inner_text("#day-name"); p.clock.run_for(180000); p.wait_for_timeout(500)
+    ok("21 day label after midnight", x == "Morgen" and p.inner_text("#day-name") == "Heute", f"{x} -> {p.inner_text('#day-name')}")
+    # 22
+    p = page(b, hash_="#d=2026-12-28&t=12:00"); n0 = p.evaluate("history.length")
+    for _ in range(4):
+        p.click("#list .row >> nth=0"); p.wait_for_timeout(250); p.click("#back"); p.wait_for_timeout(350)
+    n1 = p.evaluate("history.length")
+    p.click("#list .row >> nth=0"); p.wait_for_timeout(400); p.evaluate("__app.setTime(870, true)"); p.wait_for_timeout(500); p.go_back(); p.wait_for_timeout(600)
+    ok("22 one history entry, Back keeps the time", n1 - n0 <= 1 and p.inner_text("#time") == "14:30" and p.locator("#dname").count() == 0 and "t=14:30" in p.url, f"{n0} -> {n1}, {p.url.split('#')[1]}")
+    p.go_forward(); p.wait_for_timeout(600); ok("22 Forward opens the place again", p.locator("#dname").count() == 1 and p.inner_text("#time") == "14:30")
+    p.keyboard.press("Escape"); p.wait_for_timeout(500); p.evaluate("location.hash='#d=2026-12-29&t=11:00'"); p.wait_for_timeout(600)
+    ok("22 an address typed by hand works", p.inner_text("#time") == "11:00")
+    p.wait_for_timeout(1000); ok("23 the live region speaks", p.inner_text("#live") != "", p.inner_text("#live"))
+    # 5
+    p.goto(BASE + "#v=" + p.evaluate("__app.M.venues[0].id") + "&d=" + p.evaluate("new Date(Date.now()+864e5).toISOString().slice(0,10)") + "&t=22:00"); p.wait_for_timeout(900)
+    ok("5 no sunshine at night", "Minuten" not in p.inner_text("#dwx"), p.inner_text("#dwx") + " / " + p.inner_text("#wx"))
+    ok("no console errors (regressions)", not p.errs, p.errs[:3])
+    p = page(b, hash_="#d=2026-12-26&t=22:00"); p.click("[data-f=open]"); p.wait_for_timeout(600)
+    print("tomorrow with the opening filter:", p.evaluate("""(()=>{const H=__app.H; H.tables.delete('2027-02-03'); const t=performance.now(); for(let i=0;i<__app.M.n;i++)H.row(i,'2027-02-03'); return Math.round(performance.now()-t)})()"""), "ms for all places")
+
+
+def new_fields(b):
+    """Parks, second kinds and uncertain places, with changed names of kinds in the real data; and data of two builds."""
+    d = json.loads((DOCS / "data" / "venues.json").read_text())
+    for v in d["venues"]:  # around the start view, so that the list shows them
+        v.pop("also", None); v.pop("unsure", None)
+        if v["kind"] == "park":
+            v["kind"] = "square"
+    near = sorted(d["venues"], key=lambda v: abs(v["lat"] - 48.868) + abs(v["lon"] - 2.3812))
+    near[0].update(kind="park", terraces=[], src="osm", name="Parc de test"); near[0].pop("hours", None)
+    rest = [v for v in near[1:40] if v["kind"] == "restaurant"]
+    rest[0]["also"] = ["cafe"]; rest[1]["unsure"] = True
+
+    def give(p):
+        p.route("**/data/venues.json", lambda r: r.fulfill(content_type="application/json", body=json.dumps(d)))
+
+    p = page(b, 360, 640, "fr-FR", "#d=2026-06-15&t=13:00", prep=give)
+    p.click("#grip"); p.wait_for_timeout(400); p.click("#grip"); p.wait_for_timeout(400); p.screenshot(path=OUT / "chips.png")
+    vis = "[...__app.codes].map((c,i)=>c===9?-1:i).filter(i=>i>=0).map(i=>__app.M.venues[i])"
+    p.click("[data-f=park]"); p.wait_for_timeout(300)
+    ok("parks chip", p.evaluate(f"{vis}.map(v=>v.name)") == ["Parc de test"])
+    p.click("#list .row >> nth=0"); p.wait_for_timeout(500)
+    ok("park: no word about a terrace", "terrasse" not in (p.inner_text("#sheet")).lower(), p.inner_text(".det dl").replace("\n", " | "))
+    p.screenshot(path=OUT / "park.png"); p.click("#back"); p.wait_for_timeout(400)
+    p.click("[data-f=park]"); p.click("[data-f=cafe]"); p.wait_for_timeout(300)
+    ok("'also' counts for the café filter", p.evaluate(f"{vis}.some(v=>v.kind==='restaurant')"))
+    p = page(b, hash_=f"#v={rest[1]['id']}&d=2026-06-15&t=13:00", prep=give)
+    ok("uncertain place: hint", p.locator("#unsure").count() == 1, p.inner_text("#unsure")); p.screenshot(path=OUT / "unsure.png")
+    p.click("#back"); p.wait_for_timeout(500); p.click("#grip"); p.wait_for_timeout(500)
+    while not p.locator(".q").count() and p.locator("#more").count():
+        p.click("#more"); p.wait_for_timeout(200)
+    ok("uncertain place: mark in the list", p.locator(".q").count() == 1); p.locator(".q").scroll_into_view_if_needed(); p.screenshot(path=OUT / "mark.png")
+    d["venues"].reverse()
+    p = page(b, wait=False, prep=give); p.wait_for_timeout(1500)
+    ok("data of two builds: message", "neu" in p.inner_text("#head"), p.inner_text("#head").replace("\n", " | "))
 
 
 def speed(b):
@@ -171,7 +301,10 @@ def speed(b):
 
 with sync_playwright() as pw:
     b = pw.chromium.launch(channel="chrome", args=["--use-angle=metal", "--enable-gpu"])
-    for f in (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, speed):
+    todo = sys.argv[2:]
+    for f in (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, speed):
+        if todo and f.__name__ not in todo:
+            continue
         try:
             f(b)
         except Exception as e:  # the other checks still run

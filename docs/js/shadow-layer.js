@@ -128,6 +128,7 @@ export class ShadowLayer {
     this._map = null;
     clearTimeout(this._refineTimer);
     clearTimeout(this._retryTimer);
+    clearTimeout(this._metaTimer);
     if (map) {
       map.off('style.load', this._onStyle);
       if (map.style && map.getLayer(this.id)) map.removeLayer(this.id); // calls onRemove
@@ -188,7 +189,12 @@ export class ShadowLayer {
       this._meta = meta;
       this._repaint();
     } catch (err) {
-      console.error('ShadowLayer: cannot read meta.json, no shadows:', err);
+      if (!this._map) return;
+      // A lost connection must not mean "no shadows until the page is loaded again": 5 s, 10 s … 5 min.
+      this._metaTries = (this._metaTries || 0) + 1;
+      console.warn('ShadowLayer: cannot read meta.json, will try again:', err);
+      clearTimeout(this._metaTimer);
+      this._metaTimer = setTimeout(() => this._loadMeta(), Math.min(300000, 2500 * 2 ** this._metaTries));
     }
   }
 

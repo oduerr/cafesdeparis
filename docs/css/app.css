@@ -80,6 +80,8 @@ body.full .maplibregl-ctrl-bottom-left, body.full .maplibregl-ctrl-bottom-left *
 .row .rt b { font-weight: 700; font-size: 17px; font-stretch: 88%; font-variant-numeric: tabular-nums; }
 .row .rt small { display: block; font-size: 14px; color: var(--soft); }
 .row.dim .nm, .row.dim .rt b { color: var(--soft); font-weight: 600; }
+.q { display: inline-grid; place-items: center; width: 17px; height: 17px; border: 1.5px solid #8b94b0; border-radius: 50%; font-size: 12px; font-weight: 700; color: var(--soft); vertical-align: 2px; }
+.warn { margin-top: 10px; padding: 9px 12px; background: #fff4cc; border-radius: 6px; font-size: 15px; }
 .strip { grid-column: 2 / 4; position: relative; height: 5px; margin-top: 6px; border-radius: 1px; background: #c5cde4; }
 .strip::after { content: ''; position: absolute; left: var(--now, 0); top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--ink); }
 #list.late .strip::after { content: none; }
@@ -166,3 +168,4 @@ dialog::backdrop { background: rgba(20, 34, 77, .5); }
 @media (min-width: 720px) and (max-height: 520px) { #bar { height: 56px; } .big { font-size: 20px; } }
 @media (max-width: 380px) { #clock { gap: 10px; } #time { font-size: 38px; } .big { font-size: 21px; } #now { padding: 0 11px; } #tools button { width: 42px; } .cta { padding: 6px 12px 6px 8px; font-stretch: 88%; } .cta.second { padding: 5px 11px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
+[tabindex="-1"]:focus-visible { outline: none; }

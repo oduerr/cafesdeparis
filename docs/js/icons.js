@@ -33,6 +33,7 @@ export const ICONS = {
 };
 const cloud = '<path d="M7 18a4 4 0 0 1-.4-8A5.5 5.5 0 0 1 17.2 9.5 4.3 4.3 0 0 1 17 18z" fill="#fff"/>';
 export const SKY = {
+  night: `<svg class="sky" viewBox="0 0 24 24" aria-hidden="true">${shapes.set}</svg>`,
   clear: '<svg class="sky" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5" fill="#ffc91f"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2" stroke="#ffc91f" stroke-width="2" stroke-linecap="round"/></svg>',
   mixed: `<svg class="sky" viewBox="0 0 24 24" aria-hidden="true"><circle cx="16" cy="8" r="5" fill="#ffc91f"/>${cloud}</svg>`,
   cloudy: `<svg class="sky" viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="7" r="3.5" fill="#ffc91f"/>${cloud}</svg>`,

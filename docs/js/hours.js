@@ -1,34 +1,62 @@
 // Opening hours from OpenStreetMap, read with opening_hours.js (LGPL-3.0, loaded only when needed).
 // The library works in the time zone of the device. We therefore give it dates whose LOCAL fields show the Paris clock.
 import { STEP, STEPS } from './model.js';
+import { addDays } from './time.js';
 
 const PLACE = { lat: 48.862, lon: 2.388, address: { country_code: 'fr', state: 'Île-de-France' } };
-export const UNKNOWN = 0, CLOSED = 1, OPEN = 2, ALWAYS = 3; // ALWAYS: a public square
+// ALWAYS: a public square. HOLIDAY: open on a normal day of this kind, but today is a public holiday
+// and the entry says nothing about holidays, so nobody knows.
+export const UNKNOWN = 0, CLOSED = 1, OPEN = 2, ALWAYS = 3, HOLIDAY = 4;
 
-let OH = null;
-let loading = null;
+let OH = null, loading = null, tries = 0;
 export function loadHours() {
-  loading ||= import('../vendor/opening_hours.min.mjs').then((m) => { OH = m.default; return true; }).catch(() => false);
+  // a new address for each try: browsers may remember that a module failed
+  loading ||= import(`../vendor/opening_hours.min.mjs${tries++ ? `?try=${tries}` : ''}`)
+    .then((m) => { OH = m.default; return true; }).catch(() => { loading = null; return false; });
   return loading;
 }
+export const hoursReady = () => !!OH;
+
+/** Public holidays in France. */
+export function isHoliday(day) {
+  const md = day.slice(5);
+  if (['01-01', '05-01', '05-08', '07-14', '08-15', '11-01', '11-11', '12-25'].includes(md)) return true;
+  const y = +day.slice(0, 4), a = y % 19, b = Math.floor(y / 100), c = y % 100; // Easter, Meeus/Jones/Butcher
+  const h = (19 * a + b - Math.floor(b / 4) - Math.floor((b - Math.floor((b + 8) / 25) + 1) / 3) + 15) % 30;
+  const l = (32 + 2 * (b % 4) + 2 * Math.floor(c / 4) - h - (c % 4)) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const n = h + l - 7 * m + 114;
+  const easter = `${y}-${String(Math.floor(n / 31)).padStart(2, '0')}-${String((n % 31) + 1).padStart(2, '0')}`;
+  return [1, 39, 50].some((x) => addDays(easter, x) === day);
+}
+
+const MONTH = /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/;
+const local = (day) => { const [y, m, d] = day.split('-').map(Number); return new Date(y, m - 1, d); };
 
 export class Hours {
   constructor(venues) {
     this.v = venues;
     this.parsed = new Array(venues.length);
-    this.setDay(null);
+    this.tables = new Map();
+    this.day = null;
   }
 
-  setDay(day) {
-    if (day === this.day) return;
-    this.day = day;
-    this.rows = new Array(this.v.length);
-    this.done = 0;
+  table(day) {
+    let x = this.tables.get(day);
+    if (!x) {
+      x = { rows: new Array(this.v.length), over: new Uint8Array(this.v.length), done: 0 };
+      this.tables.set(day, x);
+      if (this.tables.size > 4) for (const k of this.tables.keys()) if (k !== this.day && k !== day) { this.tables.delete(k); break; }
+    }
+    return x;
   }
 
-  /** Table of the day for a place: one state per 5 minutes; null before the library is loaded. */
-  row(i) {
-    if (this.rows[i]) return this.rows[i];
+  setDay(day) { this.day = day; }
+  get done() { return this.table(this.day).done; }
+
+  /** Table of a day for a place: one state per 5 minutes; null before the library is loaded. */
+  row(i, day = this.day) {
+    const T = this.table(day);
+    if (T.rows[i]) return T.rows[i];
     const v = this.v[i];
     const r = new Uint8Array(STEPS);
     if (v.kind === 'square') r.fill(ALWAYS);
@@ -39,24 +67,33 @@ export class Hours {
         try { o = new OH(v.hours, PLACE, { locale: 'en' }); } catch { o = null; }
         this.parsed[i] = o;
       }
-      if (o) {
-        const [y, m, d] = this.day.split('-').map(Number);
-        const a = new Date(y, m - 1, d), b = new Date(y, m - 1, d + 1);
-        try {
-          r.fill(CLOSED);
-          for (const [from, to, unknown] of o.getOpenIntervals(a, b)) {
-            const k = (t) => (t >= b ? STEPS : t <= a ? 0 : Math.round((t.getHours() * 60 + t.getMinutes()) / STEP));
-            r.fill(unknown ? UNKNOWN : OPEN, k(from), k(to));
-          }
-        } catch { r.fill(UNKNOWN); }
-      }
+      if (o) try { this.fill(r, T, i, o, day); } catch { r.fill(UNKNOWN); }
     }
-    return (this.rows[i] = r);
+    return (T.rows[i] = r);
   }
 
-  at(i, k) { const r = this.row(i); return r ? r[Math.min(k, STEPS - 1)] : UNKNOWN; }
+  fill(r, T, i, o, day) {
+    const text = this.v[i].hours, ph = /\bPH\b/.test(text);
+    // The library does not know 1 January as a holiday in all of France. 25 December, one week before,
+    // is a holiday on the same day of the week, so its PH rule gives the right answer.
+    const use = ph && day.endsWith('-01-01') && !MONTH.test(text) ? addDays(day, -7) : day;
+    const a = local(use), b = local(addDays(use, 1));
+    const unsure = !ph && isHoliday(day), unsureNight = !ph && isHoliday(addDays(day, -1));
+    r.fill(CLOSED);
+    // One hour more on the right shows whether a place stays open after midnight,
+    // one day more on the left shows to which day the hours after midnight belong.
+    for (const [from, to, unknown] of o.getOpenIntervals(local(addDays(use, -1)), new Date(b.getFullYear(), b.getMonth(), b.getDate(), 1))) {
+      if (to <= a || from >= b) continue;
+      const k = (t) => (t >= b ? STEPS : t <= a ? 0 : Math.round((t.getHours() * 60 + t.getMinutes()) / STEP));
+      const night = from < a && to - a < 12 * 3600000;
+      r.fill(unknown ? UNKNOWN : (night ? unsureNight : unsure) ? HOLIDAY : OPEN, k(from), k(to));
+      if (to > b) T.over[i] = 1;
+    }
+  }
 
-  /** Minutes at which the state of step k ends on this day; 1440 means midnight or later. */
+  at(i, k, day) { const r = this.row(i, day); return r ? r[Math.min(k, STEPS - 1)] : UNKNOWN; }
+
+  /** Minutes at which the state of step k ends on this day; 1440 = 24:00 or later (see pastMidnight). */
   until(i, k) {
     const r = this.row(i);
     if (!r) return 1440;
@@ -64,14 +101,16 @@ export class Hours {
     while (e < STEPS && r[e] === r[k]) e++;
     return e * STEP;
   }
+  pastMidnight(i) { this.row(i); return !!this.table(this.day).over[i]; }
 
   /** Works through all places in small pieces, so that the page stays fluid. */
   async prepare() {
     const day = this.day;
     if (!(await loadHours())) return false;
-    while (this.done < this.v.length) {
+    const T = this.table(day);
+    while (T.done < this.v.length) {
       const t = performance.now();
-      while (this.done < this.v.length && performance.now() - t < 8) this.row(this.done++);
+      while (T.done < this.v.length && performance.now() - t < 8) this.row(T.done++, day);
       await new Promise((r) => setTimeout(r, 0));
       if (this.day !== day) return false;
     }
