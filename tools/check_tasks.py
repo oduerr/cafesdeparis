@@ -860,7 +860,66 @@ def speed(b):
     print("day table:", p.evaluate("(()=>{const t=performance.now();__app.M.day('2027-05-05');return performance.now()-t})()"), "ms; data ready, map ready:", p.evaluate("['data-ready','map-ready'].map(n=>Math.round(performance.getEntriesByName(n)[0].startTime))"), "ms")
 
 
-GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, polish, view3d, view3d_errors, light, perf, perf_gpu, speed)
+def my_place(b):
+    """The sun at the position of the user: a line in the list, the 3D view, the way back."""
+    where = {"longitude": 2.3835, "latitude": 48.8665, "accuracy": 14}
+    for w, h in ((390, 760), (1280, 800)):
+        p = page(b, w, h, hash_="#d=2026-06-15&t=15:00", geolocation=where, permissions=["geolocation"], prep=sunny)
+        sent = []; p.on("request", lambda r: sent.append(r.url))
+        ok(f"{w}: no line before", p.locator("#here").count() == 0 and p.locator("#open3d").count() == 0)
+        p.click("#locate"); p.wait_for_selector("#here", timeout=15000); p.wait_for_timeout(900); p.screenshot(path=OUT / f"here_{w}.png")
+        said, bb, dock = p.inner_text("#here .verdict"), p.locator("#open3d").bounding_box(), p.locator("#dock").bounding_box()
+        ok(f"{w}: verdict and accuracy", len(said) > 5 and "15 m" in p.inner_text("#head"), said)
+        ok(f"{w}: 3D can be tapped", bb["height"] >= 44 and (w > 700 or bb["y"] + bb["height"] < dock["y"]), bb)
+        ok(f"{w}: the position is not sent", not any("2.38" in u.split("?")[-1] and "open-meteo" not in u for u in sent if "?" in u))
+        n = p.evaluate("history.length"); p.click("#open3d"); p.wait_for_function("window.__app.view && window.__app.view.scene", timeout=20000); p.wait_for_timeout(1800); p.screenshot(path=OUT / f"here3d_{w}.png")
+        ok(f"{w}: 3D of the position", p.inner_text("#v3name") == "Dein Standort" and p.inner_text("#v3state") == said and p.evaluate("history.length") == n + 1, (p.inner_text("#v3name"), p.inner_text("#v3state")))
+        ok(f"{w}: the position is not in the address", "3d" not in p.url and "v=" not in p.url, p.url.split("#")[-1])
+        p.evaluate("__app.setTime(11*60,true)"); p.wait_for_timeout(300); p.click("#v3mode [data-m=chair]"); p.wait_for_timeout(500); p.screenshot(path=OUT / f"here_from_{w}.png")
+        ok(f"{w}: from here", p.inner_text("#v3mode [data-m=chair]") == "Von hier")
+        p.evaluate("__app.setDay('2026-12-26')"); p.wait_for_timeout(400); ok(f"{w}: another day", p.evaluate("__app.view.now.D.day") == "2026-12-26")
+        p.go_back(); p.wait_for_timeout(500); ok(f"{w}: Back closes the view, the line stays", p.evaluate("!__app.view") and p.locator("#here").count() == 1)
+        p.click("#open3d"); p.wait_for_function("!!window.__app.view"); p.wait_for_timeout(300)
+        if w > 700:  # the list lies beside the view
+            p.click("#list .row >> nth=0"); p.wait_for_timeout(700)
+            ok(f"{w}: a place from the list closes the view of the position", p.evaluate("!__app.view && __app.S.sel>=0"))
+            p.click("#open3d"); p.wait_for_function("window.__app.view && window.__app.view.i===window.__app.S.sel"); ok(f"{w}: its own 3D", p.inner_text("#v3name") == p.inner_text("#dname"))
+            p.click("#v3close"); p.wait_for_timeout(400); p.click("#back"); p.wait_for_timeout(400); p.click("#open3d"); p.wait_for_function("!!window.__app.view"); p.click("#locate"); p.wait_for_timeout(2500)
+            ok(f"{w}: a new position closes the old view", p.evaluate("!__app.view") and p.locator("#here").count() == 1)
+        else:
+            p.click("#v3close"); p.wait_for_timeout(500); ok(f"{w}: closed", p.evaluate("!__app.view") and p.evaluate("document.activeElement.id") == "open3d", p.evaluate("document.activeElement.id"))
+        ok(f"{w}: no errors", not [e for e in p.errs if "ERR_FAILED" not in e], p.errs[:3]); p.context.close()
+    p = page(b, geolocation={"longitude": 9.18, "latitude": 47.66}, permissions=["geolocation"]); p.click("#locate"); p.wait_for_timeout(900)
+    ok("far away: message, no line", "au\u00dferhalb" in p.inner_text("#toast") and p.locator("#here").count() == 0, p.inner_text("#toast")); p.context.close()
+    p = page(b, geolocation=where, permissions=["geolocation"], block="**/tiles/16/**"); p.click("#locate"); p.wait_for_timeout(2500)
+    ok("no heights: the list still works", p.locator("#here").count() == 0 and p.locator("#list .row").count() > 3 and "berechnet" not in p.inner_text("#head")); p.context.close()
+
+
+def ar_here(b):
+    """The AR test at the position of the user. Goes away together with ar.js."""
+    if not (DOCS / "js/ar.js").exists():
+        return
+    global BASE
+    base, st = BASE, "(()=>{const v=__app.ar.view,s=v.sun();return {at:v.at,state:s.state,el:s.el,roofs:!!v.skyline,text:document.querySelector('#ar-where').textContent}})()"
+    BASE = base + "?ar=1"
+    try:
+        for name, where in (("paris", {"longitude": 2.3835, "latitude": 48.8665, "accuracy": 14}), ("konstanz", {"longitude": 9.18, "latitude": 47.66, "accuracy": 14})):
+            p = page(b, 390, 760, hash_="#d=2026-06-15&t=15:00", geolocation=where, permissions=["geolocation"], prep=sunny); p.screenshot(path=OUT / f"ar_{name}0.png")
+            p.click("#ar-open"); p.wait_for_selector("#ar-go:enabled", timeout=15000); p.screenshot(path=OUT / f"ar_{name}1.png"); p.click("#ar-no"); p.wait_for_timeout(2300); p.screenshot(path=OUT / f"ar_{name}2.png")
+            x = p.evaluate(st); ok(f"AR {name}", x["roofs"] == (name == "paris") and bool(x["at"]) == (name != "paris"), x)
+            p.go_back(); p.wait_for_timeout(400); ok(f"AR {name}: Back closes it", p.locator("#ar").count() == 0 and p.locator("#ar-open").count() == 1)
+            ok(f"AR {name}: no errors", not [e for e in p.errs if "ERR_FAILED" not in e], p.errs[:3])
+            if name == "paris":
+                p.click("#locate"); p.wait_for_selector("#here", timeout=15000); p.wait_for_timeout(600); p.screenshot(path=OUT / "ar_line.png")
+                ok("AR next to 3D", p.locator("#here #ar-open").count() == 1 and p.locator("#here #open3d").count() == 1 and p.locator("#ar-open").count() == 1)
+            p.context.close()
+        p = page(b, init="navigator.geolocation.getCurrentPosition=(f,no)=>setTimeout(()=>no({code:1}),50)"); p.click("#ar-open"); p.wait_for_timeout(500)
+        ok("AR refused position: message", "nicht freigegeben" in p.inner_text("#ar-where") and p.locator("#ar-go:enabled").count() == 0); p.click("#ar-close"); p.context.close()
+    finally:
+        BASE = base
+
+
+GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, polish, view3d, view3d_errors, my_place, ar_here, light, perf, perf_gpu, speed)
 todo = ARGS[1:]
 if not todo:
     run = lambda g: subprocess.Popen([sys.executable, __file__, str(OUT / g), "--browser", BROWSER, *(["--stub"] if STUB else []), g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

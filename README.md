@@ -13,6 +13,12 @@ The shadows on the map are computed in the browser from the same heights (`docs/
 
 Optional **3D view** of a place (`docs/js/view3d.js`): from above with real roofs, trees, shadows and the run of the sun (`scene3d.js`, own WebGL2), or from the terrace chair (`chair.js`, 2D canvas). Nothing of it is loaded before the tap on "3D". Windows and façades are decoration; the state always comes from the list.
 
+**Your own position** (`docs/js/here.js`): after a tap on the location button the list says how long the sun stays where you stand, with the same 3D view. The browser computes the horizon profiles from the height tiles; the position does not leave the device. For a try from elsewhere: `?at=48.8665,2.3835`.
+
+**AR test**, only with `?ar=1` (`docs/js/ar.js`): the run of the sun over the camera picture, for a place or for your position. Outside of the covered area it shows only the run of the sun. The head of the file says how to remove it.
+
+`?perf=1` measures the page on a real device, `?perf=gpu` the 3D scene.
+
 ## Limits
 - The position of a terrace is estimated from the permit and the façade. A permit does not prove that the terrace is set up today.
 - Awnings, parasols and buildings newer than the laser scan are not known.

@@ -1,14 +1,16 @@
 // TEST, only with ?ar=1 in the address: the run of the sun over the picture of the camera.
 // To remove it: delete this file and tests/js/ar.test.js, and the line with "ar.js" in app.js.
 // The picture of the camera goes into a <video> element and nowhere else: nothing is stored or sent.
-// For a try outside of Paris: ?ar=1&at=47.66,9.18 takes the sun of that place (without roofs and shade; hours stay Paris time).
+// In a place it shows the sun of that place, in the list the sun at the position of the user: with roofs and shade where there are heights,
+// elsewhere only the run of the sun (hours stay Paris time). ?ar=1&at=47.66,9.18 pretends a position.
 import { STEP, STEPS, MIN_ELEVATION } from './model.js';
 import { curves, AZ_MIN, AZ_STEP } from './chair.js';
 import { pathOf, stateAt } from './view3d.js';
 import { sunInto } from './sun.js';
 import { fromParis } from './time.js';
 import { getLang } from './i18n.js';
-import { clock, esc } from './views.js';
+import { clock } from './views.js';
+import { position, hasHeights, spot } from './here.js';
 
 const RAD = Math.PI / 180;
 /** Magnetic north lies this many degrees east of true north. Paris, end of 2026: 2.13°, World Magnetic Model 2025 (geomag.bgs.ac.uk). */
@@ -95,6 +97,8 @@ const TEXT = {
     intro: 'Halte das Handy hoch. Du siehst, wo die Sonne an diesem Tag entlangläuft.',
     place: 'Der Sonnenlauf stimmt in ganz Paris. Farben und Dächer stimmen nur an der Terrasse von {p}.',
     placeAt: 'Der Sonnenlauf gilt für den Ort in der Adresse ({p}). Dächer und Schatten fehlen hier.',
+    openHere: 'AR-Test: mein Standort', finding: 'Dein Standort wird gesucht …', noPlace: 'Der Standort ist nicht freigegeben. Du kannst AR auch bei einem Lokal starten.',
+    placeSpot: 'Sonnenlauf, Farben und Dächer gelten für deinen Standort, auf etwa {n} m genau.', placeHere: 'Der Sonnenlauf gilt für deinen Standort. Dächer und Schatten fehlen hier, denn dafür gibt es keine Höhendaten.',
     privacy: 'Das Kamerabild bleibt auf deinem Gerät. Nichts wird aufgenommen oder gesendet.',
     care: 'Nicht direkt in die Sonne schauen.', ask: 'Dein iPhone fragt gleich nach Bewegung und Kamera.',
     hint: 'Passt es nicht? Zieh das Bild seitlich, bis eine Dachkante passt. Zwei Finger ändern die Größe.',
@@ -111,6 +115,8 @@ const TEXT = {
     intro: 'Tiens le téléphone devant toi. Tu vois le chemin du soleil ce jour-là.',
     place: 'Le chemin du soleil est juste dans tout Paris. Les couleurs et les toits ne sont justes que sur la terrasse de {p}.',
     placeAt: 'Le chemin du soleil est celui du lieu dans l’adresse ({p}). Ici, pas de toits ni d’ombre.',
+    openHere: 'Test AR : ma position', finding: 'Recherche de ta position…', noPlace: 'La position n’est pas autorisée. Tu peux aussi lancer l’AR depuis un café.',
+    placeSpot: 'Le chemin du soleil, les couleurs et les toits valent pour ta position, à {n} m près environ.', placeHere: 'Le chemin du soleil vaut pour ta position. Ici, pas de toits ni d’ombre : les hauteurs manquent.',
     privacy: 'L’image de la caméra reste sur ton appareil. Rien n’est enregistré ni envoyé.',
     care: 'Ne regarde pas directement le soleil.', ask: 'Ton iPhone va demander l’accès au mouvement et à la caméra.',
     hint: 'Décalé ? Fais glisser l’image sur le côté jusqu’à ce qu’un bord de toit corresponde. Deux doigts changent la taille.',
@@ -127,6 +133,8 @@ const TEXT = {
     intro: 'Hold up your phone. You see the path of the sun on this day.',
     place: 'The path of the sun is right all over Paris. Colours and roofs are right only on the terrace of {p}.',
     placeAt: 'The path of the sun is for the place in the address ({p}). There are no roofs and no shade here.',
+    openHere: 'AR test: my location', finding: 'Looking for your location…', noPlace: 'Location access is not allowed. You can also start AR from a café.',
+    placeSpot: 'The path of the sun, colours and roofs are for your location, to within about {n} m.', placeHere: 'The path of the sun is for your location. There are no roofs and no shade here, because there are no heights.',
     privacy: 'The camera picture stays on your device. Nothing is recorded or sent.',
     care: 'Do not look directly into the sun.', ask: 'Your iPhone will ask for motion and for the camera.',
     hint: 'Does it not fit? Drag the picture sideways until the edge of a roof fits. Two fingers change the size.',
@@ -145,6 +153,7 @@ const t = (key, v = {}) => TEXT[getLang()][key].replace(/\{(\w+)\}/g, (_, k) => 
 const COLOR = { sun: '#ffc91f', tree: '#7fae58', shade: '#8ea2e0' }, INK = '#14224d';
 const CSS = `
 #ar-open { flex: none; min-height: 44px; margin-left: auto; padding: 0 12px; border-radius: 8px; border: 1.5px solid var(--enamel); color: var(--enamel); font-weight: 700; font-size: 15px; }
+#ar-open.cta { display: block; margin: 9px 0 0; padding: 0 14px; background: none; }
 #ar-open + #open3d, #open3d + #ar-open { margin-left: 0; }
 #ar { position: absolute; z-index: 3; inset: 0 0 var(--dock); overflow: hidden; color: #fff; background: linear-gradient(#5c8fd0, #c9dff2 60%, #aeb6c4); }
 body.ar :is(#map, #top, #sheet, #view3d, #pick) { visibility: hidden; }
@@ -167,6 +176,7 @@ body.ar :is(#map, #top, #sheet, #view3d, #pick) { visibility: hidden; }
 #ar-card p { margin-top: 9px; font-size: 15.5px; line-height: 1.4; }
 #ar-card div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 #ar-card button { padding: 0 16px; border: 1.5px solid var(--enamel); color: var(--enamel); }
+#ar-card button:disabled { opacity: .45; }
 #ar-card button:first-child { background: var(--enamel); color: #fff; }
 @media (min-width: 720px) { /* the plaque stands on the right of the panel: the text goes to its left */
   #ar { bottom: 0; }
@@ -178,16 +188,17 @@ body.ar :is(#map, #top, #sheet, #view3d, #pick) { visibility: hidden; }
 
 // ---------- the view ----------
 class ArView {
-  constructor(app, at, onClose) {
-    Object.assign(this, { app, at, onClose, dead: false, live: false, stream: null, q: null, goal: null, offset: null, drag: 0, az: 180, el: 15, fov: FOV, mode: 'hand', roofs: true, turnNo: 0, pointers: new Map() });
-    const name = app.M.venues[app.S.sel].name, iphone = typeof globalThis.DeviceOrientationEvent?.requestPermission === 'function' && 'ongesturestart' in globalThis;
+  /** who: {M, i} = place i of a model, or {at: [lat, lon]} = only the sun, with the text `where`; or a promise of that */
+  constructor(app, who, onClose) {
+    Object.assign(this, { app, who: null, at: null, onClose, dead: false, live: false, stream: null, q: null, goal: null, offset: null, drag: 0, az: 180, el: 15, fov: FOV, mode: 'hand', roofs: true, turnNo: 0, pointers: new Map() });
+    const iphone = typeof globalThis.DeviceOrientationEvent?.requestPermission === 'function' && 'ongesturestart' in globalThis;
     const el = this.box = document.createElement('section');
     el.id = 'ar';
     el.setAttribute('aria-label', t('title'));
     el.innerHTML = '<video playsinline muted autoplay hidden></video><canvas role="img"></canvas>'
-      + `<div id="ar-top"><div id="ar-lg">${(at ? ['sun'] : ['sun', 'tree', 'shade']).map((k) => `<span><i style="--c:${COLOR[k]}"></i>${t(k)}</span>`).join('')}</div><button type="button" id="ar-close" aria-label="${t('close')}">×</button></div>`
-      + `<div id="ar-foot" hidden><div><span id="ar-say" role="status"></span><b>${t('care')}</b></div>${at ? '' : `<button type="button" id="ar-roofs" aria-pressed="true">${t('roofs')}</button>`}</div>`
-      + `<div id="ar-card"><h2>${t('title')}</h2><p>${t('intro')} <b>${t('care')}</b></p><p>${at ? t('placeAt', { p: at.join(', ') }) : t('place', { p: esc(name) })}</p><p>${t('privacy')}</p>${iphone ? `<p>${t('ask')}</p>` : ''}<div><button type="button" id="ar-go">${t('start')}</button><button type="button" id="ar-no">${t('without')}</button></div></div>`;
+      + `<div id="ar-top"><div id="ar-lg"></div><button type="button" id="ar-close" aria-label="${t('close')}">×</button></div>`
+      + `<div id="ar-foot" hidden><div><span id="ar-say" role="status"></span><b>${t('care')}</b></div><button type="button" id="ar-roofs" aria-pressed="true">${t('roofs')}</button></div>`
+      + `<div id="ar-card"><h2>${t('title')}</h2><p>${t('intro')} <b>${t('care')}</b></p><p id="ar-where" role="status">${t('finding')}</p><p>${t('privacy')}</p>${iphone ? `<p>${t('ask')}</p>` : ''}<div><button type="button" id="ar-go" disabled>${t('start')}</button><button type="button" id="ar-no" disabled>${t('without')}</button></div></div>`;
     document.body.append(el);
     document.body.classList.add('ar');
     this.$ = (id) => el.querySelector(`#${id}`);
@@ -196,7 +207,7 @@ class ArView {
     this.$('ar-close').onclick = () => onClose();
     this.$('ar-go').onclick = () => this.begin(true);
     this.$('ar-no').onclick = () => this.begin(false);
-    if (!at) this.$('ar-roofs').onclick = (e) => { this.roofs = !this.roofs; e.currentTarget.setAttribute('aria-pressed', String(this.roofs)); };
+    this.$('ar-roofs').onclick = (e) => { this.roofs = !this.roofs; e.currentTarget.setAttribute('aria-pressed', String(this.roofs)); };
     this.gestures();
     this.off = new AbortController(); // ends all listeners outside of the box
     const on = (target, name2, f, more) => target.addEventListener(name2, f, { signal: this.off.signal, ...more });
@@ -208,6 +219,18 @@ class ArView {
     }, { capture: true });
     this.canvas.tabIndex = 0;
     this.sensor = (e) => this.sense(e);
+    this.$('ar-close').focus({ preventScroll: true });
+    if (who.then) who.then((w) => this.about(w), () => { if (!this.dead) this.$('ar-where').textContent = t('noPlace'); }); else this.about(who);
+  }
+
+  /** The place is known: the user can start. */
+  about(who) {
+    if (this.dead) return;
+    this.who = who; this.at = who.at || null;
+    this.$('ar-lg').innerHTML = (this.at ? ['sun'] : ['sun', 'tree', 'shade']).map((k) => `<span><i style="--c:${COLOR[k]}"></i>${t(k)}</span>`).join('');
+    this.$('ar-roofs').hidden = !!this.at;
+    this.$('ar-where').textContent = who.where;
+    this.$('ar-go').disabled = this.$('ar-no').disabled = false;
     this.$('ar-go').focus({ preventScroll: true });
   }
 
@@ -325,10 +348,10 @@ class ArView {
 
   /** Sun and path at the time that the app shows. */
   sun() {
-    const { S, M, D } = this.app, i = S.sel, key = `${i}|${S.day}`;
+    const { S } = this.app, { M, i } = this.who, key = S.day, D = this.at ? null : M.day(S.day);
     if (key !== this.key) {
       this.key = key;
-      this.path = pathOf(D, i);
+      this.path = this.at ? [] : pathOf(D, i);
       this.skyline = this.at ? null : curves(M, i).skyline;
       if (this.at) this.path = Array.from({ length: STEPS }, (_, k) => {
         const p = sunInto(fromParis(S.day, k * STEP), this.at[0], this.at[1], {});
@@ -349,7 +372,6 @@ class ArView {
   frame(now) {
     if (this.dead) return;
     this.raf = requestAnimationFrame((x) => this.frame(x));
-    if (this.app.S.sel < 0) return;
     if (this.goal) { this.q = smooth(this.q, this.goal, this.last ? Math.min(200, now - this.last) : 1e4); this.last = now; }
     const angle = screen.orientation?.angle ?? globalThis.orientation ?? 0;
     const cam = this.mode === 'hand' || !this.q ? handCamera(this.az, this.el) : camera(this.q, angle, (this.offset || 0) + (this.mode === 'compass' ? DECLINATION : 0) + this.drag);
@@ -426,6 +448,18 @@ class ArView {
   }
 }
 
+/** The position of the user, with roofs and shade when there are heights around it. */
+async function here(app) {
+  const p = await position();
+  if (hasHeights(app.M.areas, p)) {
+    try {
+      const s = await spot(p, app.M, new URL('tiles/', document.baseURI), '');
+      if (s) return { M: s.M, i: 0, where: t('placeSpot', { n: Math.max(5, Math.round(p.acc / 5) * 5) }) };
+    } catch (e) { console.warn('position:', e.message); }
+  }
+  return { at: [p.lat, p.lon], where: t('placeHere') };
+}
+
 // ---------- the button ----------
 /** app = window.__app of app.js. Adds the button next to "3D" whenever the app writes the head of a place. */
 export function start(app) {
@@ -438,15 +472,15 @@ export function start(app) {
   // The back button of a phone closes only this view: one more entry in the history with the same address.
   const close = (back = true) => { if (shut() && back && history.state?.ar) history.back(); };
   const open = () => {
-    if (view || app.S.sel < 0) return;
+    if (view) return;
+    const i = app.S.sel;
     try { history.pushState({ ...history.state, ar: true }, ''); } catch { /* Safari: too many calls */ }
-    view = api.view = new ArView(app, place, close);
+    view = api.view = new ArView(app, i < 0 ? here(app) : place ? { at: place, where: t('placeAt', { p: place.join(', ') }) } : { M: app.M, i, where: t('place', { p: app.M.venues[i].name }) }, close);
   };
   const add = () => {
-    const row = head.querySelector('.vrow');
-    if (!row || row.querySelector('#ar-open')) return;
-    const b = Object.assign(document.createElement('button'), { id: 'ar-open', type: 'button', textContent: t('open'), onclick: open });
-    row.insertBefore(b, row.querySelector('#open3d'));
+    if (head.querySelector('#ar-open') || !head.firstChild) return;
+    const row = head.querySelector('.vrow'), b = Object.assign(document.createElement('button'), { id: 'ar-open', type: 'button', textContent: t(row ? 'open' : 'openHere'), onclick: open });
+    if (row) row.insertBefore(b, row.querySelector('#open3d')); else { b.className = 'cta'; head.append(b); }
   };
   addEventListener('popstate', shut);
   new MutationObserver(add).observe(head, { childList: true });
