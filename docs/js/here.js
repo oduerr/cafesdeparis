@@ -92,6 +92,36 @@ export function horizon(f, points, { az0, azStep, nAz, quant, layers }) {
   return out;
 }
 
+/** The houses around a standing person, for the picture of the camera; N directions from north, clockwise, in degrees:
+ *  near = metres to the first wall (Infinity: none), foot and top = elevation of its foot and of the highest roof there, corner = 1 where a house ends. */
+export function walls({ top, ground, N, s, high }, px, py, n = 720) {
+  const near = new Float32Array(n).fill(Infinity), foot = new Float32Array(n), roof = new Float32Array(n), corner = new Uint8Array(n);
+  const eye = ground[Math.floor(py) * N + Math.floor(px)] / 10 + 1.6;
+  for (let k = 0; k < n; k++) {
+    const a = ((k * 360) / n) * RAD, dx = Math.sin(a) / s, dy = -Math.cos(a) / s;
+    let t = 0;
+    for (let d = 0.5; eye + t * d <= high; d += Math.max(STEP0, GROWTH * d)) {
+      const i = Math.floor(px + dx * d), j = Math.floor(py + dy * d);
+      if (i < 0 || j < 0 || i >= N || j >= N) break;
+      const c = j * N + i, w = top[c];
+      if (w >= 32768 || w - ground[c] <= 35) continue; // no trees, no vans
+      if (near[k] === Infinity) { near[k] = d; foot[k] = Math.atan((ground[c] / 10 - eye) / d) / RAD; }
+      t = Math.max(t, (w / 10 - eye) / d);
+    }
+    roof[k] = Math.atan(t) / RAD;
+  }
+  // a wall seen at a small angle also gets far away quickly, but evenly: a corner is a jump that its neighbours do not have
+  const step = (k) => { const a = near[(k + n) % n], b = near[(k + 1 + n) % n]; return a === b ? 0 : a === Infinity || b === Infinity ? 9 : Math.abs(Math.log(b / a)); };
+  for (let k = 0; k < n; k++) if (step(k) > 0.15 && step(k) > 2.5 * Math.max(step(k - 1), step(k + 1)) && Math.min(near[k], near[(k + 1) % n]) < 120) corner[near[k] < near[(k + 1) % n] ? k : (k + 1) % n] = 1;
+  return { near, foot, roof, corner };
+}
+
+/** The same for a place of the list. */
+export async function wallsAt({ lat, lon }, tilesUrl) {
+  const dec = decoder(tilesUrl);
+  try { const f = await heights(lat, lon, dec.tile), o = openGround(f, 12); return o && walls(f, o.px, o.py); } finally { dec.close(); }
+}
+
 /** Decodes tiles in the worker of the shadow layer; close() ends it. */
 function decoder(tilesUrl) {
   const w = new Worker(new URL('./shadow-worker.js', import.meta.url)), open = new Map();
@@ -118,5 +148,5 @@ export async function spot(pos, model, tilesUrl, name) {
   const venue = { id: 'here', name, lat, lon, kind: 'other', me: true };
   const M = new Model([venue], { ...model.meta, n: 1, nPoints: cells.length, ids: idHash(['here']) }, horizon(f, cells, model.meta));
   M.points = [cells.map(([a, b]) => [(a - o.px) * f.s, (o.py - b) * f.s])]; // metres east and north, as in points.json
-  return { M, lat, lon, acc: pos.acc, moved: o.moved };
+  return { M, lat, lon, acc: pos.acc, moved: o.moved, walls: walls(f, o.px, o.py) };
 }

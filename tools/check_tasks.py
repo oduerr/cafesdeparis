@@ -900,13 +900,13 @@ def ar_here(b):
     if not (DOCS / "js/ar.js").exists():
         return
     global BASE
-    base, st = BASE, "(()=>{const v=__app.ar.view,s=v.sun();return {at:v.at,state:s.state,el:s.el,roofs:!!v.skyline,text:document.querySelector('#ar-where').textContent}})()"
+    base, st = BASE, "(()=>{const v=__app.ar.view,s=v.sun();return {at:v.at,state:s.state,el:s.el,roofs:!!v.sky,walls:!!v.walls,own:[...(function(){return __app.bar.own||[]})()].some(x=>x),verdict:document.querySelector('#ar-verdict').textContent,text:document.querySelector('#ar-where').textContent}})()"
     BASE = base + "?ar=1"
     try:
         for name, where in (("paris", {"longitude": 2.3835, "latitude": 48.8665, "accuracy": 14}), ("konstanz", {"longitude": 9.18, "latitude": 47.66, "accuracy": 14})):
             p = page(b, 390, 760, hash_="#d=2026-06-15&t=15:00", geolocation=where, permissions=["geolocation"], prep=sunny); p.screenshot(path=OUT / f"ar_{name}0.png")
             p.click("#ar-open"); p.wait_for_selector("#ar-go:enabled", timeout=15000); p.screenshot(path=OUT / f"ar_{name}1.png"); p.click("#ar-no"); p.wait_for_timeout(2300); p.screenshot(path=OUT / f"ar_{name}2.png")
-            x = p.evaluate(st); ok(f"AR {name}", x["roofs"] == (name == "paris") and bool(x["at"]) == (name != "paris"), x)
+            x = p.evaluate(st); ok(f"AR {name}", x["roofs"] == x["walls"] == x["own"] == (name == "paris") and bool(x["at"]) == (name != "paris"), x)
             p.go_back(); p.wait_for_timeout(400); ok(f"AR {name}: Back closes it", p.locator("#ar").count() == 0 and p.locator("#ar-open").count() == 1)
             ok(f"AR {name}: no errors", not [e for e in p.errs if "ERR_FAILED" not in e], p.errs[:3])
             if name == "paris":

@@ -55,3 +55,12 @@ test('covered: the districts and a margin, not Konstanz, not the west of Paris',
 });
 test('cells: 0.79 m, one cell to the east is one more', () => { const a = cellOf(48.86, 2.38), b = cellOf(48.86, 2.38 + 360 / (65536 * 512)); assert.ok(Math.abs(a.s - 0.786) < 0.002 && Math.abs(b.x - a.x - 1) < 1e-6); });
 test('a pretended position from the address', async () => { const p = await position('?ar=1&at=47.66,9.18'); assert.equal(p.lat, 47.66); assert.equal(p.lon, 9.18); });
+test('walls: a square of houses around a point has a foot, a top and corners', async () => {
+  const { walls } = await import('../../docs/js/here.js');
+  const N = 201, top = new Uint16Array(N * N), ground = new Uint16Array(N * N);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) if (j < 90 && i > 80 && i < 121) top[j * N + i] = 200; // a house of 20 m, 10 m to the north, 40 m wide
+  const w = walls({ top, ground, N, s: 1, high: 20 }, 100.5, 100.5);
+  assert.ok(Math.abs(w.near[0] - 10.5) < 0.6 && Math.abs(w.roof[0] - Math.atan(18.4 / 10.5) * 57.3) < 2 && Math.abs(w.foot[0] + Math.atan(1.6 / 10.5) * 57.3) < 1);
+  assert.equal(w.near[360], Infinity);
+  assert.equal(w.corner.reduce((a, b) => a + b), 2);
+});

@@ -32,6 +32,7 @@ const S = {
   ref: null,                            // {lon, lat, name, me, spot}: distances are measured from here; spot = the sun at the position of the user (here.js)
   mid: null,                            // {lon, lat}: middle of the visible map
   street: false,                        // the search box shows the name of a street
+  look: null,                           // {M, i}: what the AR test shows, {}: only the sun there
   v3: '', mode: 'top',                  // the 3D view: '' closed, 'top' or 'chair'; mode = the perspective for the next time
   shown: 30, shadows: store.get('shadows') !== '0',
 };
@@ -122,7 +123,7 @@ const mLat = 111200, mLon = 111320 * Math.cos((PARIS.lat * Math.PI) / 180);
 const dist = (v) => (S.ref ? Math.hypot((v.lat - S.ref.lat) * mLat, (v.lon - S.ref.lon) * mLon) : null);
 
 /** What the verdict, the time bar and the 3D view are about: the open place, else the position of the user, else null. */
-const subject = () => (S.sel >= 0 ? { M, D, i: S.sel } : S.ref?.spot ? { M: S.ref.spot.M, D: S.ref.spot.M.day(S.day), i: 0 } : null);
+const subject = () => (S.look ? (S.look.M ? { M: S.look.M, D: S.look.M.day(S.day), i: S.look.i } : null) : S.sel >= 0 ? { M, D, i: S.sel } : S.ref?.spot ? { M: S.ref.spot.M, D: S.ref.spot.M.day(S.day), i: 0 } : null);
 
 // ---------- list ----------
 /** D, k: day and step for the sun; kh: step for the opening hours (they differ after sunset). */
@@ -334,9 +335,9 @@ function frame(ts = performance.now()) {
   const k = stepNow();
   $('time').textContent = hhmm(Math.floor(S.min));
   bar.setTime(S.min);
-  let sub = S.sel >= 0 || view ? subject() : null;
+  let sub = S.sel >= 0 || view || S.look ? subject() : null;
   if (view && view.model !== sub?.M) { closeView(); sub = S.sel >= 0 ? sub : null; } // the position that it showed is gone
-  bar.own = sub ? sub.D.raw.subarray(sub.i * STEPS, (sub.i + 1) * STEPS) : null; // the chart belongs to what the sheet or the view shows
+  bar.own = sub ? sub.D.raw.subarray(sub.i * STEPS, (sub.i + 1) * STEPS) : S.look ? new Uint8Array(STEPS) : null; // the chart belongs to what the sheet or the view shows
   bar.draw();
   skipped = half && !final && !view && !skipped;
   if (skipped) { schedule(false); return; } // the next frame brings the rest
@@ -365,7 +366,7 @@ function complete() {
   if (listPart && S.sel < 0) renderList(k, true);
 }
 function slow(k, final) {
-  const sub = S.sel >= 0 || view ? subject() : null;
+  const sub = S.sel >= 0 || view || S.look ? subject() : null;
   renderClock();
   bar.setText(S.min, D.el[k] < MIN_ELEVATION ? t('nightText', { t: V.clock(S.min) }) : `${V.clock(S.min)}, ${sub ? V.verdict(sub.D, sub.i, k, S.day === today(), grey) : tn(grey(D, k) ? 'ifClear' : 'nSunThen', bar.counts[k])}`);
   if (view && !final && !sheet.wide.matches) return; // the 3D view covers the sheet
@@ -1075,7 +1076,7 @@ async function start() {
     if (v3) openView({ push: false, mode: v3 });
   }
   // for the tests in tools/
-  window.__app = { S, M, wx, H, map, setTime, setDay, get D() { return D; }, get codes() { return mapCodes; }, get marks() { return marks; }, get half() { return half; }, get view() { return view; } };
+  window.__app = { S, M, wx, H, map, setTime, setDay, schedule, get bar() { return bar; }, get D() { return D; }, get codes() { return mapCodes; }, get marks() { return marks; }, get half() { return half; }, get view() { return view; } };
   if (params.get('ar') === '1') import('./ar.js').then((m) => m.start(window.__app)); // AR test: delete this line and ar.js to remove it
   if (params.has('perf')) import(params.get('perf') === 'gpu' ? './perf-gpu.js' : './perf.js').then((m) => m.start(window.__app)); // measuring display for real devices
 }
