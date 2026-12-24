@@ -1049,6 +1049,7 @@ async function start() {
   }
   // for the tests in tools/
   window.__app = { S, M, wx, H, map, setTime, setDay, get D() { return D; }, get codes() { return mapCodes; }, get marks() { return marks; }, get half() { return half; }, get view() { return view; } };
+  if (params.get('ar') === '1') import('./ar.js').then((m) => m.start(window.__app)); // AR test: delete this line and ar.js to remove it
   if (params.has('perf')) import(params.get('perf') === 'gpu' ? './perf-gpu.js' : './perf.js').then((m) => m.start(window.__app)); // measuring display for real devices
 }
 start();
