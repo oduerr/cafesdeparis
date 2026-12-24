@@ -20,7 +20,7 @@ export function profiles(model, i) {
 }
 
 export const AZ_MIN = 48, AZ_MAX = 312, AZ_STEP = 0.5;
-/** Curves for drawChair, one value for each half degree: skyline (all, median), roofs (solid, median), band (the highest of the five). */
+/** Curves for Chair.draw, one value for each half degree: skyline (all, median), roofs (solid, median), band (the highest of the five). */
 export function curves(model, i) {
   const at = profiles(model, i), n = (AZ_MAX - AZ_MIN) / AZ_STEP + 1, mid = model.meta.nPoints >> 1;
   const skyline = new Float32Array(n), roofs = new Float32Array(n), band = new Float32Array(n);
@@ -54,15 +54,8 @@ export function layout(w, h, { path, curves: c, top = 0, bottom = 0, az, camera 
   return { w, h, horizon, vy, hx, mid, eTop, X: (a) => w / 2 + (a - mid) * hx, Y: (e) => horizon - e * vy, azAt: (x) => mid + (x - w / 2) / hx };
 }
 
-/** Roofs, windows and trees for all directions; only new when the place, the size or the leaves change. */
-function backdrop(cache, c, L, dpr, leaves) {
-  const key = [L.w, L.h, L.hx.toFixed(3), L.vy.toFixed(3), L.horizon, leaves, dpr].join();
-  if (cache.key === key && cache.of === c) return cache.canvas;
-  cache.key = key; cache.of = c;
-  const cv = (cache.canvas ||= document.createElement('canvas')), W = (AZ_MAX - AZ_MIN) * L.hx;
-  cv.width = Math.round(W * dpr); cv.height = Math.round(L.h * dpr);
-  const g = cv.getContext('2d');
-  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+/** Roofs, windows and trees for all directions, and the pavement; only new when the place, the size or the leaves change. */
+function street(g, W, c, L, leaves) {
   const x = (j) => j * AZ_STEP * L.hx, y = (e) => (e > 90 ? -20 : L.horizon - e * L.vy), n = c.skyline.length;
   const shape = (v) => { g.beginPath(); g.moveTo(0, L.horizon); for (let j = 0; j < n; j++) g.lineTo(x(j), y(v[j])); g.lineTo(W, L.horizon); g.closePath(); };
   // where only a part of the terrace is in shade
@@ -138,7 +131,10 @@ function backdrop(cache, c, L, dpr, leaves) {
   g.beginPath(); let up = false;
   for (let j = 0; j < n; j++) { const v = c.roofs[j]; if (v > 90) { up = false; continue; } g[up ? 'lineTo' : 'moveTo'](x(j), y(v)); up = true; }
   g.stroke();
-  return cv;
+  const floor = g.createLinearGradient(0, L.horizon, 0, L.h);
+  floor.addColorStop(0, '#b9b4ac'); floor.addColorStop(1, '#dcd6ca');
+  g.fillStyle = floor; g.fillRect(0, L.horizon, W, L.h - L.horizon);
+  g.fillStyle = 'rgba(70,72,92,.35)'; g.fillRect(0, L.horizon, W, 2);
 }
 
 function star(g, x, y, r) {
@@ -147,91 +143,146 @@ function star(g, x, y, r) {
   g.closePath();
 }
 
-/**
- * Draws the view and returns its layout (for dragging the time).
- * curves: see curves(); path: [{az, el, min, state, label}], state = sun | tree | shade | night;
- * now: {az, el, state}; theme: {leaves, cloudy, words: [east, south, west], top, bottom, w, h, camera, cache}
- */
-export function drawChair(canvas, { curves: c, path, now, theme }) {
-  const { w = canvas.clientWidth, h = canvas.clientHeight } = theme, dpr = Math.min(2, devicePixelRatio || 1);
-  if (!w || !h) return null;
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
-  const g = canvas.getContext('2d', { alpha: false }), L = layout(w, h, { path, curves: c, top: theme.top, bottom: theme.bottom, az: theme.hold ? null : now.az, camera: theme.camera });
-  g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  // sky
-  const d = clamp(now.el / 6, -1, 1), hi = clamp((now.el - 6) / 16, 0, 1);
-  const tone = (t) => (d < 0 ? mix(t[1], t[0], -d) : mix(t[1], t[2], Math.max(d * 0.45, hi)));
-  const sky = g.createLinearGradient(0, 0, 0, L.horizon);
-  sky.addColorStop(0, theme.cloudy && d > 0 ? mix(DULL[0], DULL[0], 0) : tone(ZENITH)); sky.addColorStop(1, theme.cloudy && d > 0 ? mix(DULL[1], DULL[1], 0) : tone(LOW));
-  g.fillStyle = sky; g.fillRect(0, 0, w, L.horizon + 1); // the pavement covers the rest: large fills are what costs on a phone
-  const sx = L.X(now.az), sy = L.Y(now.el), lit = now.state === 'sun', up = now.state !== 'night';
-  if (up && !theme.cloudy) {
-    const far = Math.max(w, h) * 0.42, glow = g.createRadialGradient(sx, sy, 0, sx, sy, far), x0 = Math.max(0, sx - far), y0 = Math.max(0, sy - far);
-    glow.addColorStop(0, 'rgba(255,244,200,.85)'); glow.addColorStop(0.25, 'rgba(255,236,170,.32)'); glow.addColorStop(1, 'rgba(255,236,170,0)');
-    g.fillStyle = glow; g.fillRect(x0, y0, Math.min(w, sx + far) - x0, Math.min(L.horizon, sy + far) - y0);
-  }
-  // the street: drawn once, then only the visible part is copied, pixel for pixel
-  const street = backdrop((theme.cache ||= {}), c, L, dpr, theme.leaves), cut = clamp(Math.round(-L.X(AZ_MIN) * dpr), 0, Math.max(0, street.width - canvas.width));
-  const wide = Math.min(canvas.width, street.width), high = Math.min(canvas.height, Math.ceil((L.horizon + 1) * dpr));
-  g.setTransform(1, 0, 0, 1, 0, 0);
-  g.drawImage(street, cut, 0, wide, high, 0, 0, wide, high);
-  g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  // pavement
-  const floor = g.createLinearGradient(0, L.horizon, 0, h);
-  floor.addColorStop(0, '#b9b4ac'); floor.addColorStop(1, '#dcd6ca');
-  g.fillStyle = floor; g.fillRect(0, L.horizon, w, h - L.horizon);
-  g.fillStyle = 'rgba(70,72,92,.35)'; g.fillRect(0, L.horizon, w, 2);
-  // light: dark at night, dull in shade
-  const night = clamp((4 - now.el) / 8, 0, 0.62);
-  if (night) { g.fillStyle = `rgba(20,26,72,${night})`; g.fillRect(0, 0, w, h); }
+const FONT = "Archivo, 'Helvetica Neue', Arial, sans-serif";
+const SKY_H = 128, GLOW = 256; // small pictures that are stretched: a gradient does not need more
 
-  // the run of the sun: dotted where it is hidden, a wide yellow band where the list says "sun"
-  const pts = path.filter((p) => p.el > -0.5);
+/**
+ * The view as a stack of pictures. A new time moves them; it paints only the small ones that really change (the sun, the cup),
+ * because painting the whole view for each step was too much for some phones.
+ */
+export class Chair {
+  constructor(box) {
+    this.box = box;
+    this.keys = {};
+    this.at = {};
+    const el = (name, tag = 'canvas', to = box) => { const e = this[name] = document.createElement(tag); e.setAttribute('aria-hidden', 'true'); to.append(e); return e; };
+    el('air', 'div').style.overflow = 'hidden';
+    el('sky', 'canvas', this.air); el('glow', 'canvas', this.air);
+    el('street'); el('night', 'div'); el('run'); el('sun'); el('words', 'div'); el('table');
+    this.night.style.background = 'rgb(20,26,72)';
+    for (const e of [this.glow, this.street, this.run, this.sun, this.words]) e.style.willChange = 'transform';
+  }
+  /** Paints one picture again if its key is new. */
+  paint(name, w, h, dpr, key, draw) {
+    key = `${key}|${w}|${h}|${dpr}`;
+    if (this.keys[name] === key) return;
+    this.keys[name] = key;
+    const cv = this[name];
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); // also clears it
+    this.style(name, 'width', `${name === 'sky' ? this.w : w}px`); this.style(name, 'height', `${name === 'sky' ? this.high : h}px`);
+    const g = cv.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    draw(g);
+  }
+  style(name, prop, value) { const id = `${name}.${prop}`; if (this.at[id] !== value) this[name].style[prop] = this.at[id] = value; }
+  move(name, x, y, more = '') { this.style(name, 'transform', `translate(${+x.toFixed(2)}px,${+y.toFixed(2)}px)${more}`); }
+  destroy() { for (const e of this.box.querySelectorAll('canvas')) e.width = e.height = 0; this.box.innerHTML = ''; } // Safari keeps the memory of a canvas until its size is 0
+
+  /**
+   * Shows the view and returns its layout (for dragging the time).
+   * curves: see curves(); path: [{az, el, min, state, label}], state = sun | tree | shade | night;
+   * now: {az, el, state}; theme: {leaves, cloudy, words: [east, south, west], top, bottom, w, h, camera, hold}
+   */
+  draw({ curves: c, path, now, theme }) {
+    const { w, h } = theme, dpr = Math.min(2, devicePixelRatio || 1);
+    if (!w || !h) return null;
+    const L = layout(w, h, { path, curves: c, top: theme.top, bottom: theme.bottom, az: theme.hold ? null : now.az, camera: theme.camera });
+    if (this.of !== c || this.path !== path) { this.of = c; this.path = path; this.turn = (this.turn || 0) + 1; }
+    const W = (AZ_MAX - AZ_MIN) * L.hx, left = Math.round(L.X(AZ_MIN) * dpr) / dpr, size = `${L.hx.toFixed(3)},${L.vy.toFixed(3)},${L.horizon},${this.turn}`;
+    // sky
+    const d = clamp(now.el / 6, -1, 1), hi = clamp((now.el - 6) / 16, 0, 1);
+    const tone = (t) => (d < 0 ? mix(t[1], t[0], -d) : mix(t[1], t[2], Math.max(d * 0.45, hi)));
+    const dull = theme.cloudy && d > 0, up = now.state !== 'night', lit = now.state === 'sun', sx = L.X(now.az), sy = L.Y(now.el);
+    const high = dull ? mix(DULL[0], DULL[0], 0) : tone(ZENITH), low = dull ? mix(DULL[1], DULL[1], 0) : tone(LOW);
+    this.style('air', 'width', `${w}px`); this.style('air', 'height', `${L.horizon + 1}px`);
+    this.w = w; this.high = L.horizon + 1; // the sky is stretched to this
+    this.paint('sky', 2, SKY_H, 1, `${high}${low}|${w}|${L.horizon}`, (g) => { const sky = g.createLinearGradient(0, 0, 0, SKY_H); sky.addColorStop(0, high); sky.addColorStop(1, low); g.fillStyle = sky; g.fillRect(0, 0, 2, SKY_H); });
+    this.style('glow', 'visibility', up && !theme.cloudy ? '' : 'hidden');
+    this.paint('glow', GLOW, GLOW, 1, '', (g) => {
+      const glow = g.createRadialGradient(GLOW / 2, GLOW / 2, 0, GLOW / 2, GLOW / 2, GLOW / 2);
+      glow.addColorStop(0, 'rgba(255,244,200,.85)'); glow.addColorStop(0.25, 'rgba(255,236,170,.32)'); glow.addColorStop(1, 'rgba(255,236,170,0)');
+      g.fillStyle = glow; g.fillRect(0, 0, GLOW, GLOW);
+    });
+    const far = Math.max(w, h) * 0.42;
+    this.move('glow', sx - far, sy - far, ` scale(${(far * 2 / GLOW).toFixed(4)})`);
+    // the street with the pavement
+    this.paint('street', W, h, dpr, `${size},${theme.leaves}`, (g) => street(g, W, c, L, theme.leaves));
+    this.move('street', left, 0);
+    // light: dark at night
+    const night = clamp((4 - now.el) / 8, 0, 0.62), dark = night > 0.3;
+    this.style('night', 'width', `${w}px`); this.style('night', 'height', `${h}px`); this.style('night', 'opacity', night.toFixed(3)); this.style('night', 'visibility', night ? '' : 'hidden');
+
+    // the run of the sun with the hours; an hour that would touch the sun or the edge is left out
+    const pts = path.filter((p) => p.el > -0.5), hours = [];
+    let used = -99;
+    for (const p of pts) {
+      if (!p.label) continue;
+      const x = L.X(p.az), y = L.Y(p.el);
+      if (x < 14 || x > w - 14 || x - used < 27 || Math.hypot(x - sx, y - 16 - sy) < 32) continue;
+      used = x;
+      hours.push(p);
+    }
+    this.paint('run', W, L.horizon + 12, dpr, `${size},${hours.map((p) => p.label)}`, (g) => arc(g, pts, hours, (a) => (a - AZ_MIN) * L.hx, L.Y));
+    this.move('run', left, 0);
+    // the sun itself; behind a roof only its outline shows
+    const r = clamp(Math.min(w, h) * 0.055, 17, 30), m = Math.ceil(r + 5);
+    this.style('sun', 'visibility', up ? '' : 'hidden');
+    this.paint('sun', 2 * m, 2 * m, dpr, `${r},${now.state},${theme.cloudy}`, (g) => sun(g, m, r, now.state, theme.cloudy));
+    this.move('sun', sx - m, sy - m);
+    // compass words on the pavement
+    const named = `${size},${theme.words}`;
+    if (this.keys.words !== named) {
+      this.keys.words = named;
+      this.words.innerHTML = '';
+      [90, 180, 270].forEach((a, q) => { const s = document.createElement('span'); s.textContent = theme.words[q]; s.style.left = `${(a - AZ_MIN) * L.hx}px`; this.words.append(s); });
+    }
+    this.move('words', left, L.horizon + 14);
+    this.style('words', 'color', dark ? '#fff' : INK);
+    [90, 180, 270].forEach((a, q) => { const x = L.X(a), s = this.words.children[q], v = x > 24 && x < w - 24 ? '' : 'hidden'; if (s.style.visibility !== v) s.style.visibility = v; });
+    // your table: bright with a shadow of the cup in the sun, dull in the shade
+    const ground = h - theme.bottom, room = ground - L.horizon;
+    this.style('table', 'visibility', room > 50 ? '' : 'hidden');
+    if (room > 50) {
+      const ry = (room - 32) / 2, rx = Math.min(190, w * 0.36, ry * 6), k = Math.min(1, ry / 26), tw = 2 * Math.ceil(rx * 1.04 + 3), th = Math.ceil(room + 12), bright = lit && !theme.cloudy;
+      const shift = bright ? Math.round(clamp(Math.sin((now.az - L.mid) * 0.01745), -1, 1) * 26 * k * dpr) / dpr : 0;
+      this.paint('table', tw, th, dpr, `${rx},${ry},${bright},${dark},${shift}`, (g) => table(g, tw / 2, room - ry - 3, rx, ry, k, bright, dark, shift));
+      this.move('table', w / 2 - tw / 2, L.horizon);
+    }
+    return L;
+  }
+}
+
+/** Dotted where the sun is hidden, a wide yellow band where the list says "sun". */
+function arc(g, pts, hours, X, Y) {
   g.lineCap = 'round'; g.lineJoin = 'round';
   const run = (test, draw) => { for (let a = 0; a < pts.length; a++) { if (!test(pts[a])) continue; let b = a; while (b + 1 < pts.length && test(pts[b + 1])) b++; draw(a, b); a = b; } };
-  const trace = (a, b) => { g.beginPath(); for (let q = a; q <= b; q++) g[q > a ? 'lineTo' : 'moveTo'](L.X(pts[q].az), L.Y(pts[q].el)); if (a === b) g.lineTo(L.X(pts[a].az) + 0.1, L.Y(pts[a].el)); };
+  const trace = (a, b) => { g.beginPath(); for (let q = a; q <= b; q++) g[q > a ? 'lineTo' : 'moveTo'](X(pts[q].az), Y(pts[q].el)); if (a === b) g.lineTo(X(pts[a].az) + 0.1, Y(pts[a].el)); };
   g.setLineDash([0.1, 8]);
-  for (const [col, lw] of [['rgba(20,34,77,.5)', 5.4], ['#fff', 3.6]]) { g.strokeStyle = col; g.lineWidth = lw; trace(0, pts.length - 1); g.stroke(); }
+  if (pts.length) for (const [col, lw] of [['rgba(20,34,77,.5)', 5.4], ['#fff', 3.6]]) { g.strokeStyle = col; g.lineWidth = lw; trace(0, pts.length - 1); g.stroke(); }
   g.setLineDash([]);
   run((p) => p.state === 'tree', (a, b) => { for (const [col, lw] of [['rgba(255,255,255,.9)', 7], ['#6f9a4d', 4]]) { g.strokeStyle = col; g.lineWidth = lw; trace(a, b); g.stroke(); } });
-  run((p) => p.state === 'sun', (a, b) => { for (const [col, lw] of [[INK, 10], [SUN, 7]]) { g.strokeStyle = col; g.lineWidth = lw; trace(a, Math.min(pts.length - 1, b)); g.stroke(); } });
-  // hours
-  g.font = "700 16px Archivo, 'Helvetica Neue', Arial, sans-serif"; g.textAlign = 'center'; g.textBaseline = 'alphabetic';
-  let used = -99;
-  for (const p of pts) {
-    if (!p.label) continue;
-    const x = L.X(p.az), y = L.Y(p.el);
-    if (x < 14 || x > w - 14 || x - used < 27 || Math.hypot(x - sx, y - 16 - sy) < 32) continue;
-    used = x;
+  run((p) => p.state === 'sun', (a, b) => { for (const [col, lw] of [[INK, 10], [SUN, 7]]) { g.strokeStyle = col; g.lineWidth = lw; trace(a, b); g.stroke(); } });
+  g.font = `700 16px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+  for (const p of hours) {
+    const x = X(p.az), y = Y(p.el);
     g.lineWidth = 4; g.strokeStyle = 'rgba(255,255,255,.92)'; g.strokeText(p.label, x, y - 12);
     g.fillStyle = INK; g.fillText(p.label, x, y - 12);
   }
-  // the sun itself; behind a roof only its outline shows
-  if (up) {
-    const r = clamp(Math.min(w, h) * 0.055, 17, 30);
-    star(g, sx, sy, r + 2); g.lineWidth = 2.4;
-    if (lit) { g.fillStyle = theme.cloudy ? '#eef0f6' : SUN; g.strokeStyle = theme.cloudy ? '#5a678f' : INK; g.fill(); g.stroke(); if (!theme.cloudy) { g.fillStyle = '#fff3b8'; g.beginPath(); g.arc(sx, sy, r * 0.45, 0, 7); g.fill(); } }
-    else { g.fillStyle = now.state === 'tree' ? 'rgba(255,226,120,.75)' : 'rgba(255,255,255,.42)'; g.strokeStyle = 'rgba(20,34,77,.85)'; g.setLineDash([4, 3.4]); g.fill(); g.stroke(); g.setLineDash([]); }
-  }
-  // compass words on the pavement
-  g.font = "700 15px Archivo, 'Helvetica Neue', Arial, sans-serif"; g.textBaseline = 'middle';
-  [90, 180, 270].forEach((a, q) => { const x = L.X(a); if (x > 24 && x < w - 24) { g.fillStyle = night > 0.3 ? '#fff' : INK; g.fillText(theme.words[q], x, L.horizon + 14); } });
-  // your table: bright with a shadow of the cup in the sun, dull in the shade
-  const ground = h - theme.bottom, room = ground - L.horizon;
-  if (room > 50) {
-    const cx = w / 2, ry = (room - 32) / 2, cy = ground - ry - 3, rx = Math.min(190, w * 0.36, ry * 6), bright = lit && !theme.cloudy;
-    g.save(); g.beginPath(); g.rect(0, L.horizon, w, h); g.clip();
-    g.fillStyle = 'rgba(30,34,66,.22)'; g.beginPath(); g.ellipse(cx, cy + 8, rx * 1.04, ry, 0, 0, 7); g.fill();
-    g.fillStyle = night > 0.3 ? '#5a6188' : bright ? '#fffaf0' : '#cfd3e0'; g.strokeStyle = night > 0.3 ? '#8f98bf' : bright ? '#d9b75a' : '#8d96b4'; g.lineWidth = 3;
-    g.beginPath(); g.ellipse(cx, cy, rx, ry, 0, 0, 7); g.fill(); g.stroke();
-    const k = Math.min(1, ry / 26), away = clamp(Math.sin((now.az - L.mid) * 0.01745), -1, 1);
-    if (bright) { g.fillStyle = 'rgba(40,48,96,.32)'; g.beginPath(); g.ellipse(cx - away * 26 * k, cy + 3 * k, 24 * k, 7 * k, 0, 0, 7); g.fill(); }
-    g.fillStyle = '#fff'; g.strokeStyle = '#39456f'; g.lineWidth = 1.8;
-    g.beginPath(); g.ellipse(cx, cy, 22 * k, 7 * k, 0, 0, 7); g.fill(); g.stroke();
-    g.beginPath(); g.moveTo(cx - 13 * k, cy - 17 * k); g.quadraticCurveTo(cx - 11 * k, cy + 2 * k, cx, cy + 2 * k); g.quadraticCurveTo(cx + 11 * k, cy + 2 * k, cx + 13 * k, cy - 17 * k); g.closePath(); g.fill(); g.stroke();
-    g.beginPath(); g.arc(cx + 15 * k, cy - 10 * k, 5 * k, -1.6, 1.7); g.stroke();
-    g.fillStyle = '#5b3a26'; g.beginPath(); g.ellipse(cx, cy - 17 * k, 13 * k, 4 * k, 0, 0, 7); g.fill(); g.stroke();
-    g.restore();
-  }
-  return L;
+}
+function sun(g, m, r, state, cloudy) {
+  star(g, m, m, r + 2); g.lineWidth = 2.4;
+  if (state === 'sun') { g.fillStyle = cloudy ? '#eef0f6' : SUN; g.strokeStyle = cloudy ? '#5a678f' : INK; g.lineJoin = 'round'; g.fill(); g.stroke(); if (!cloudy) { g.fillStyle = '#fff3b8'; g.beginPath(); g.arc(m, m, r * 0.45, 0, 7); g.fill(); } }
+  else { g.fillStyle = state === 'tree' ? 'rgba(255,226,120,.75)' : 'rgba(255,255,255,.42)'; g.strokeStyle = 'rgba(20,34,77,.85)'; g.lineCap = g.lineJoin = 'round'; g.setLineDash([4, 3.4]); g.fill(); g.stroke(); }
+}
+function table(g, cx, cy, rx, ry, k, bright, dark, shift) {
+  g.fillStyle = 'rgba(30,34,66,.22)'; g.beginPath(); g.ellipse(cx, cy + 8, rx * 1.04, ry, 0, 0, 7); g.fill();
+  g.fillStyle = dark ? '#5a6188' : bright ? '#fffaf0' : '#cfd3e0'; g.strokeStyle = dark ? '#8f98bf' : bright ? '#d9b75a' : '#8d96b4'; g.lineWidth = 3;
+  g.beginPath(); g.ellipse(cx, cy, rx, ry, 0, 0, 7); g.fill(); g.stroke();
+  if (bright) { g.fillStyle = 'rgba(40,48,96,.32)'; g.beginPath(); g.ellipse(cx - shift, cy + 3 * k, 24 * k, 7 * k, 0, 0, 7); g.fill(); }
+  g.lineCap = g.lineJoin = 'round';
+  g.fillStyle = '#fff'; g.strokeStyle = '#39456f'; g.lineWidth = 1.8;
+  g.beginPath(); g.ellipse(cx, cy, 22 * k, 7 * k, 0, 0, 7); g.fill(); g.stroke();
+  g.beginPath(); g.moveTo(cx - 13 * k, cy - 17 * k); g.quadraticCurveTo(cx - 11 * k, cy + 2 * k, cx, cy + 2 * k); g.quadraticCurveTo(cx + 11 * k, cy + 2 * k, cx + 13 * k, cy - 17 * k); g.closePath(); g.fill(); g.stroke();
+  g.beginPath(); g.arc(cx + 15 * k, cy - 10 * k, 5 * k, -1.6, 1.7); g.stroke();
+  g.fillStyle = '#5b3a26'; g.beginPath(); g.ellipse(cx, cy - 17 * k, 13 * k, 4 * k, 0, 0, 7); g.fill(); g.stroke();
 }

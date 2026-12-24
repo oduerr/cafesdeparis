@@ -152,7 +152,9 @@ body.full .maplibregl-ctrl-bottom-left, body.full .maplibregl-ctrl-bottom-left *
 #view3d { position: absolute; z-index: 6; inset: 0 0 var(--dock); overflow: hidden; background: #dfe6f2; }
 body.v3 #map { visibility: hidden; }
 #v3stage, #v3top, #v3chair { position: absolute; inset: 0; width: 100%; height: 100%; }
-#v3chair { touch-action: none; cursor: ew-resize; }
+#v3chair { touch-action: none; cursor: ew-resize; overflow: hidden; }
+#v3chair > *, #v3chair > div > * { position: absolute; left: 0; top: 0; pointer-events: none; transform-origin: 0 0; }
+#v3chair span { font-weight: 700; font-size: 15px; line-height: 20px; white-space: nowrap; transform: translate(-50%, -50%); }
 #v3wait { position: absolute; inset: 0; display: grid; place-items: center; font-weight: 650; font-size: 17px; }
 #v3head { position: absolute; top: calc(var(--sat) + var(--gap)); left: var(--gap); right: var(--gap); max-width: 440px; display: flex; align-items: flex-start; gap: 8px; padding: 10px 4px 11px 14px; background: var(--paper); border-radius: 10px; box-shadow: 0 1px 6px rgba(20, 34, 77, .35); }
 #v3head > div { flex: 1; }
@@ -169,7 +171,7 @@ body.v3 #map { visibility: hidden; }
 /* the plaque with the time */
 #dock { position: absolute; z-index: 4; left: 0; right: 0; bottom: 0; color: #fff; background: var(--enamel); border: solid var(--frame); border-width: 5px 5px calc(5px + var(--sab)); box-shadow: inset 0 0 0 1.5px #fff, inset 0 26px 34px -22px rgba(255, 255, 255, .28); padding: 9px 12px 7px; user-select: none; -webkit-user-select: none; }
 #clock { display: flex; align-items: center; gap: 12px; }
-#time { font-size: 42px; line-height: 44px; font-weight: 750; font-stretch: 74%; font-variant-numeric: tabular-nums; letter-spacing: .01em; }
+#time { font-size: 42px; line-height: 44px; font-weight: 750; font-stretch: 74%; font-variant-numeric: tabular-nums; letter-spacing: .01em; contain: layout paint; will-change: transform; } /* a layer of its own: a new time paints only these digits */
 #day { flex: 1; min-height: 44px; display: flex; flex-direction: column; justify-content: center; text-align: left; line-height: 1.2; }
 #day-name { display: block; font-weight: 650; font-size: 16px; font-stretch: 88%; }
 #day-name::after { content: ''; display: inline-block; width: 7px; height: 7px; margin-left: 8px; border: solid; border-width: 0 2px 2px 0; transform: rotate(-135deg) translate(-3px, 0); }
@@ -180,6 +182,7 @@ body.v3 #map { visibility: hidden; }
 #now[aria-pressed=true] { background: #fff; color: var(--enamel-deep); }
 #bar { position: relative; height: 74px; margin-top: 4px; touch-action: none; cursor: ew-resize; }
 #chart { width: 100%; height: 100%; display: block; }
+#hand { position: absolute; left: 0; top: 0; pointer-events: none; will-change: transform; }
 #slider { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; pointer-events: none; }
 #bar:has(:focus-visible) { outline: 3px solid var(--sun); outline-offset: 1px; border-radius: 3px; }
 #days { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 2px 0 10px; }

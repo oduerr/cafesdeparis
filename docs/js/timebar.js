@@ -2,6 +2,8 @@
 import { STEP, STEPS } from './model.js';
 import { GREY } from './logic.js';
 
+const HAND = 20; // width of the picture of the hand
+
 export class TimeBar {
   /** onChange(minutes, final) */
   constructor(box, onChange) {
@@ -15,6 +17,11 @@ export class TimeBar {
     this.max = 1;
     this.own = null; // steps of one place (5 points: sun in bits 0-2, trees above) while it is open
     this.pad = 9;
+    this.key = '';
+    this.hand = document.createElement('canvas'); // the white line: its own picture, a new time only moves it
+    this.hand.id = 'hand';
+    this.canvas.after(this.hand);
+    document.fonts?.addEventListener?.('loadingdone', () => { this.key = ''; this.draw(); });
     const set = (e, final) => {
       const r = box.getBoundingClientRect();
       const f = (e.clientX - r.left - this.pad) / (r.width - 2 * this.pad);
@@ -50,22 +57,50 @@ export class TimeBar {
     this.input.max = k1 * STEP;
   }
 
-  setTime(min, text) {
-    this.k = Math.min(this.k1, Math.max(this.k0, min / STEP));
+  setTime(min) { this.k = Math.min(this.k1, Math.max(this.k0, min / STEP)); }
+  /** For the keyboard and screen readers; not needed in every frame of a drag. */
+  setText(min, text) {
     this.input.value = min;
     this.input.setAttribute('aria-valuetext', text);
+  }
+
+  /** Changes with everything that the bars show. */
+  _key(w, h, dpr) {
+    let x = 7;
+    for (let k = this.k0; k <= this.k1; k++) x = (Math.imul(x, 31) + (this.own ? this.own[k] : this.counts[k] * 2) * 2 + (this.cloud[k] >= GREY ? 1 : 0)) | 0;
+    return `${x},${!!this.own},${this.k0},${this.k1},${this.max},${w},${h},${dpr}`;
   }
 
   draw() {
     const { w, h } = this.size, dpr = Math.min(3, devicePixelRatio || 1);
     if (!w) return;
+    const X = (k) => this.pad + ((k - this.k0) / (this.k1 - this.k0)) * (w - 2 * this.pad), key = this._key(w, h, dpr);
+    if (key !== this.key) { this.key = key; this._bars(w, h, dpr, X); this._hand(h, dpr); }
+    const at = `translateX(${(X(this.k) - HAND / 2).toFixed(2)}px)`;
+    if (at !== this.at) this.hand.style.transform = this.at = at;
+  }
+
+  _hand(h, dpr) {
+    const cv = this.hand, c = cv.getContext('2d'), base = h - 19, top = 7, x = HAND / 2;
+    cv.width = HAND * dpr; cv.height = Math.round(h * dpr);
+    cv.style.width = `${HAND}px`; cv.style.height = `${h}px`;
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.fillStyle = 'rgba(12,24,70,.55)';
+    c.fillRect(x - 3, top - 4, 6, base - top + 6);
+    c.fillStyle = '#fff';
+    c.fillRect(x - 1.5, top - 4, 3, base - top + 6);
+    c.beginPath(); c.arc(x, base, 8.5, 0, 7); c.fill();
+    c.fillStyle = '#1f6b4c';
+    c.beginPath(); c.arc(x, base, 4, 0, 7); c.fill();
+  }
+
+  _bars(w, h, dpr, X) {
     if (this.canvas.width !== Math.round(w * dpr) || this.canvas.height !== Math.round(h * dpr)) {
       this.canvas.width = Math.round(w * dpr); this.canvas.height = Math.round(h * dpr);
     }
     const c = this.ctx, { k0, k1, pad } = this, base = h - 19, top = 7;
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     c.clearRect(0, 0, w, h);
-    const X = (k) => pad + ((k - k0) / (k1 - k0)) * (w - 2 * pad);
     const bw = (w - 2 * pad) / (k1 - k0);
     c.fillStyle = '#16307a';
     c.fillRect(X(k0) - bw / 2, top, w - 2 * pad + bw, base - top);
@@ -96,13 +131,5 @@ export class TimeBar {
       c.fillRect(x - 0.5, base, 1, m % every ? 3 : 5);
       if (m % every === 0 && x > 6 && x < w - 6) c.fillText(m, x, h - 1);
     }
-    const x = X(this.k);
-    c.fillStyle = 'rgba(12,24,70,.55)';
-    c.fillRect(x - 3, top - 4, 6, base - top + 6);
-    c.fillStyle = '#fff';
-    c.fillRect(x - 1.5, top - 4, 3, base - top + 6);
-    c.beginPath(); c.arc(x, base, 8.5, 0, 7); c.fill();
-    c.fillStyle = '#1f6b4c';
-    c.beginPath(); c.arc(x, base, 4, 0, 7); c.fill();
   }
 }

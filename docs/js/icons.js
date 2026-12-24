@@ -17,12 +17,12 @@ const shapes = {
 };
 export const stateSvg = (code) => `<svg class="st" viewBox="0 0 24 24" aria-hidden="true">${shapes[STATE_NAMES[code]]}</svg>`;
 
-/** Adds the shapes to the map as pictures st0 … st4. */
+/** Adds the shapes to the map as pictures st0 … st5, and gives them back. */
 export function addStateImages(map) {
   return Promise.all(STATE_NAMES.map((name, code) => new Promise((done) => {
     const img = new Image(72, 72);
-    img.onload = () => { if (!map.hasImage(`st${code}`)) map.addImage(`st${code}`, img, { pixelRatio: 3 }); done(); };
-    img.onerror = done;
+    img.onload = () => { if (!map.hasImage(`st${code}`)) map.addImage(`st${code}`, img, { pixelRatio: 3 }); done(img); };
+    img.onerror = () => done(null);
     img.src = 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 24 24">${shapes[name]}</svg>`);
   })));
 }

@@ -90,6 +90,10 @@ function trace(gl) {
     const f = raw[m] = gl[m].bind(gl);
     const direct = AT_ONCE.test(m), answer = ANSWER.test(m), drawing = DRAWS.has(m), see = watch[m];
     gl[m] = function (...a) {
+      // While its frames are played back in parts, the scene must not judge the chip: it would end itself after 8 s, before the page
+      // has the time of the pass that hangs. So its own fences count as reached; the page has others.
+      if (m === 'clientWaitSync' && s.calm && holding) return gl.ALREADY_SIGNALED;
+      if (m === 'deleteSync' && s.syncs.get(a[0]) === null) { s.syncs.set(a[0], false); return undefined; } // not made yet
       if (SYNC.test(m) && s.syncs.has(a[0])) { // a fence of the scene that waits here, or has waited
         const x = s.syncs.get(a[0]);
         return x ? f(x, ...a.slice(1)) : m === 'clientWaitSync' ? gl.TIMEOUT_EXPIRED : null;
@@ -107,7 +111,7 @@ function trace(gl) {
         if (drawing) describe(m, a);
         return f(...a);
       }
-      if (m === 'fenceSync') { const x = {}; s.syncs.set(x, null); s.list.push({ f: () => s.syncs.set(x, f(...a)), a: [], d: null }); return x; }
+      if (m === 'fenceSync') { const x = {}; s.syncs.set(x, null); s.list.push({ f: () => { if (s.syncs.get(x) !== false) s.syncs.set(x, f(...a)); }, a: [], d: null }); return x; }
       if (answer) { if (s.list.some((c) => c.d)) s.flushed++; run(s.list); s.list.length = 0; return f(...a); }
       s.list.push({ f, a: a.map((x) => (ArrayBuffer.isView(x) && !(x instanceof DataView) ? x.slice() : Array.isArray(x) ? x.slice() : x)), d: drawing ? describe(m, a) : UPLOAD.test(m) && a.some((x) => ArrayBuffer.isView(x)) ? { label: 'Hochladen', where: '', n: 0 } : null });
       if (drawing) s.drew++;
@@ -261,7 +265,7 @@ async function measure() {
   if (T) T.list = null; // from here on the calls go straight through; the scene is closed below
   holding = false;
   if (held) { const j = held; held = null; raf(j); }
-  put(`\nDauer ${fix((clock() - t0) / 1000, 0)} s${lostNow ? ', Kontext VERLOREN' : ''}${life.hidden > hides ? `, Seite war ${life.hidden - hides}-mal verdeckt (diese Zeiten fehlen)` : ''}`);
+  put(`\nDauer ${fix((clock() - t0) / 1000, 0)} s${lostNow ? (/too slow/.test(T.scene?._failed) ? ', 3D hat sich selbst beendet (zu langsam)' : ', Kontext VERLOREN') : ''}${life.hidden > hides ? `, Seite war ${life.hidden - hides}-mal verdeckt (diese Zeiten fehlen)` : ''}`);
   put('ms. n = Messungen, Aufr = Zeichenaufrufe je Bild, Drei = Dreiecke je Bild.\nerstes = mit Übersetzen der Pipeline, nicht in med und max.\neinzeln: nach jeder Gruppe ein Fence, kostet auf Kachel-GPUs etwas mehr.\nganz: ein Fence am Ende des Bildes. frei: ohne Eingriff.');
   if ($('#v3close')) $('#v3close').click();
   T = null;
@@ -293,7 +297,9 @@ async function course() {
   if (scene.setQuality) scene.setQuality({ level: level ?? 0, lock: true });
   else { if ('_doubts' in scene) scene._doubts = 99; if (level != null && 'level' in scene) { scene.level = Math.min(3, Math.max(0, level)); scene._bakeDirty = true; } }
   put(`\nÖffnen: ${fix(clock() - t, 0)} ms bis zur Szene, Bildfläche ${T.gl.drawingBufferWidth}x${T.gl.drawingBufferHeight}, Stufe ${scene.level ?? scene.stats?.level ?? '?'}`);
+  if (scene.stats?.open) put(`Öffnen, Schritte in ms: ${['compile', 'pipelines', 'picture', 'tiles', 'model', 'sun', 'all'].map((k) => `${k} ${scene.stats.open[k] ?? '–'}`).join(', ')}`);
   put(`Übersetzen (link bis fertig), ms: ${T.links.map(([p, ms]) => `${T.name(p)} ${fix(ms, 0)}`).join(', ') || 'nicht erfasst'}\nHochladen: ${T.uploads} Aufrufe, ${fix(T.uploadMs)} ms JS`);
+  T.calm = true; T.scene = scene;
   t = clock();
   put(`GPU fertig mit allem vom Öffnen nach ${show(await fence(t, GROUP_MS))} ms`);
   const none = [];

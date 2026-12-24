@@ -11,6 +11,7 @@ import { basemapStyle, setDusk, SHADOWS_BEFORE } from './basemap.js';
 import { addStateImages, stateSvg, SKY, GREY_SUN } from './icons.js';
 import { PLACES } from './places.js';
 import { setLang, detectLang, getLang } from './i18n.js';
+import { Markers, sizeAt, HIDDEN, CLOSED_BIT } from './markers.js';
 import * as V from './views.js';
 
 const { t, tn, esc } = V;
@@ -41,7 +42,8 @@ let wxTried = false;
 const wx = new Weather();
 
 const stepNow = () => Math.min(STEPS - 1, Math.round(S.min / STEP));
-const today = () => toParis(Date.now()).day;
+let todayIs = '', todayAt = -1;
+const today = () => { const s = Math.floor(Date.now() / 1000); if (s !== todayAt) { todayAt = s; todayIs = toParis(s * 1000).day; } return todayIs; }; // asked for many times in a frame
 
 // ---------- time ----------
 function setNow() {
@@ -56,6 +58,7 @@ function useDay() {
   fillClouds();
 }
 function setTime(min, final) {
+  if (min === S.min && !final && !S.follow) return; // the finger moved less than one step: nothing new to show
   if (min != null) { S.min = min; S.follow = false; }
   schedule(final);
 }
@@ -227,6 +230,19 @@ function rowsToEdge() {
   for (; n < rows.length && y < end; n++) y = rows[n].getBoundingClientRect().bottom;
   return n + Math.max(0, Math.ceil((end - y) / 60)) + 2;
 }
+/** Writes only the rows that are new: from one time step to the next most stay as they are. */
+function fillRows(ul, rows) {
+  const old = ul.rowsNow || [];
+  if (ul.children.length !== old.length) old.length = 0;
+  if (!old.length || rows.filter((h, j) => h !== old[j]).length > rows.length * 0.7) ul.innerHTML = rows.join('');
+  else {
+    for (let j = ul.children.length; j > rows.length; j--) ul.lastElementChild.remove();
+    rows.forEach((h, j) => { if (j >= old.length) ul.insertAdjacentHTML('beforeend', h); else if (h !== old[j]) ul.children[j].outerHTML = h; });
+  }
+  ul.rowsNow = rows;
+}
+/** innerHTML, but only when it is new. */
+const put = (el, h) => { if (el.putNow !== h) el.innerHTML = el.putNow = h; };
 function renderList(k, full) {
   const scroll = $('scroll');
   if (!listEl || !scroll.contains(listEl)) {
@@ -245,7 +261,7 @@ function renderList(k, full) {
   if (part && !listPart) { listFit = rowsToEdge(); listEl.style.minHeight = `${listEl.offsetHeight}px`; } // the list keeps its height: nothing jumps
   else if (!part) listEl.style.minHeight = '';
   listPart = part;
-  listEl.innerHTML = r.slice(0, part ? Math.min(S.shown, listFit) : S.shown).map(([, i]) => V.rowHtml(M.venues[i], i, LD, lk, H, dist(M.venues[i]), k, grey)).join('');
+  fillRows(listEl, r.slice(0, part ? Math.min(S.shown, listFit) : S.shown).map(([, i]) => V.rowHtml(M.venues[i], i, LD, lk, H, dist(M.venues[i]), k, grey)));
   if (focus) listEl.querySelector(`[data-i="${focus}"]`)?.focus({ preventScroll: true });
   const txt = [];
   if (S.open) {
@@ -274,29 +290,41 @@ function renderDetail(k, full) {
     $('scroll').innerHTML = V.detailBody(v, i, D, k, H, dist(v), S.ref ? (S.ref.me ? t('here') : t('near', { p: S.ref.name })) : '');
     listEl = null;
     if (focus) $(focus)?.focus({ preventScroll: true });
-  } else $('verdict').innerHTML = V.verdictHtml(D, i, k, S.day === today(), grey);
+  } else put($('verdict'), V.verdictHtml(D, i, k, S.day === today(), grey));
   const w = wx.at(fromParis(S.day, S.min), D.el[k]);
-  $('dwx').innerHTML = V.weatherHtml(w, S.day < today(), wx.n ? '' : wxTried ? 'failed' : 'loading');
+  put($('dwx'), V.weatherHtml(w, S.day < today(), wx.n ? '' : wxTried ? 'failed' : 'loading'));
   $('dopen').textContent = V.cap(V.hoursText(H, v, i, k));
   $('dpoints').textContent = D.el[k] < MIN_ELEVATION ? t('nightSub', { rise: V.clock(D.rise), set: V.clock(D.set) }) : tn('points', D.raw[i * STEPS + k] & 7);
 }
 
 // ---------- frame ----------
-let raf = 0, needFinal = false, lastSlow = 0, slowTimer = 0, restTimer = 0, nowX = '', shadowOn = null;
+let raf = 0, needFinal = false, lastSlow = 0, slowEvery = 110, slowTimer = 0, restTimer = 0, nowX = '', shadowOn = null;
 function schedule(final) {
   if (final) needFinal = true;
   raf ||= requestAnimationFrame(frame);
 }
-function frame() {
+// A phone that needs the whole time of a frame for the map would drop frames now and then. Then the map takes every second frame,
+// evenly, while the time bar still follows the finger in each one.
+let half = false, skipped = false, busy = 0, beat = 17, lastTs = 0, timeMoves = false;
+const after = new MessageChannel(); // its message comes when the frame is laid out and painted
+after.port1.onmessage = (e) => {
+  busy += (performance.now() - e.data - busy) * 0.06; // the mean of about 16 frames
+  half = busy > beat * (half ? 0.6 : 0.75);
+};
+function frame(ts = performance.now()) {
   raf = 0;
+  const gap = ts - lastTs; lastTs = ts;
+  if (gap > 6 && gap < beat) beat = gap; // the shortest time between two frames: 17, 11 or 8 ms
   const final = needFinal; needFinal = false;
-  const k = stepNow(), night = D.el[k] < MIN_ELEVATION;
+  timeMoves = !final;
+  if (!final && !view && !skipped && gap < 100) after.port2.postMessage(ts);
+  const k = stepNow();
   $('time').textContent = hhmm(Math.floor(S.min));
-  bar.setTime(S.min, night ? t('nightText', { t: V.clock(S.min) }) : `${V.clock(S.min)}, ${S.sel >= 0 ? V.verdict(D, S.sel, k, S.day === today(), grey) : tn(grey(D, k) ? 'ifClear' : 'nSunThen', bar.counts[k])}`);
+  bar.setTime(S.min);
   bar.own = S.sel >= 0 ? D.raw.subarray(S.sel * STEPS, (S.sel + 1) * STEPS) : null; // the chart belongs to what the sheet shows
   bar.draw();
-  const x = `${Math.min(100, Math.max(0, ((S.min / STEP - D.k0) / (D.k1 - D.k0)) * 100)).toFixed(2)}%`;
-  if (x !== nowX) $('scroll').style.setProperty('--now', nowX = x); // only here: a variable at the root styles the whole page again
+  skipped = half && !final && !view && !skipped;
+  if (skipped) { schedule(false); return; } // the next frame brings the rest
   if (!view) paintMarkers(k, final);
   if (shadow || view) {
     const a = Math.min(STEPS - 2, Math.floor(S.min / STEP)), f = S.min / STEP - a;
@@ -310,7 +338,7 @@ function frame() {
   // the list and the texts do not need every frame
   const now = performance.now();
   clearTimeout(slowTimer);
-  if (final || now - lastSlow > 110) { lastSlow = now; slow(k, final); } else slowTimer = setTimeout(() => schedule(false), 120);
+  if (final || now - lastSlow > slowEvery) { lastSlow = now; slow(k, final); slowEvery = Math.max(110, Math.min(300, (performance.now() - now) * 12)); } else slowTimer = setTimeout(() => schedule(false), 120);
   clearTimeout(restTimer);
   if (!final && (stale || listPart)) restTimer = setTimeout(complete, 400);
 }
@@ -323,6 +351,10 @@ function complete() {
 }
 function slow(k, final) {
   renderClock();
+  bar.setText(S.min, D.el[k] < MIN_ELEVATION ? t('nightText', { t: V.clock(S.min) }) : `${V.clock(S.min)}, ${S.sel >= 0 ? V.verdict(D, S.sel, k, S.day === today(), grey) : tn(grey(D, k) ? 'ifClear' : 'nSunThen', bar.counts[k])}`);
+  if (view && !final && !sheet.wide.matches) return; // the 3D view covers the sheet
+  const x = `${Math.min(100, Math.max(0, ((S.min / STEP - D.k0) / (D.k1 - D.k0)) * 100)).toFixed(2)}%`;
+  if (x !== nowX) $('scroll').style.setProperty('--now', nowX = x); // only here: a variable at the root styles the whole page again
   if (S.sel >= 0) renderDetail(k, final);
   else { writeHead(headHtml(k)); renderList(k, final); }
   if (final) sheet.grow();
@@ -353,8 +385,8 @@ function renderClock() {
   $('day-name').textContent = n === 0 || n === 1 ? t(n ? 'tomorrow' : 'today') : V.dateShort(d) + (Math.abs(n) > 300 ? ` ${S.day.slice(0, 4)}` : '');
   $('now').setAttribute('aria-pressed', String(S.follow));
   const w = wx.at(fromParis(S.day, S.min), D.el[stepNow()]);
-  $('wx').innerHTML = w ? `${SKY[sky(w)]}<span>${esc(t(`sky.${sky(w)}`))}, ${V.temp(w.temp)}</span>`
-    : `<span>${wxTried ? t(n < 0 ? 'wxPastShort' : wx.n ? 'wxNoneShort' : 'wxFailShort') : ''}</span>`;
+  put($('wx'), w ? `${SKY[sky(w)]}<span>${esc(t(`sky.${sky(w)}`))}, ${V.temp(w.temp)}</span>`
+    : `<span>${wxTried ? t(n < 0 ? 'wxPastShort' : wx.n ? 'wxNoneShort' : 'wxFailShort') : ''}</span>`);
 }
 
 function renderDays() {
@@ -370,9 +402,21 @@ function renderDays() {
 }
 
 // ---------- map ----------
+/** While only the time changes, the labels of a map that stands still need no new places. Without this the map looks for them again
+ *  and again, and draws itself in every frame for that. The last frame of a drag lets it work as usual. */
+let labelsDue = true;                   // new tiles have come: their labels need a place at once
+function restLabels(style) {
+  const place = style?._updatePlacement;
+  if (typeof place !== 'function') return; // private parts of the map: without them it is only slower
+  style._updatePlacement = function (...a) {
+    const now = performance.now(), only = timeMoves && now - lastTs < 150 && !map.isMoving();
+    if (only && !labelsDue && this.pauseablePlacement?.isDone?.() && now - this.placement?.lastPlacementChangeTime > 400) return false;
+    labelsDue = false;
+    return place.apply(this, a);
+  };
+}
 /** What a marker shows: state 0 to 4, 5 = sunny but clouds expected, 9 = hidden; +16 = closed, drawn pale. */
-const CLOSED_BIT = 16;
-const setFs = (i, x) => map.setFeatureState({ source: 'places', id: i }, { c: x & 15, m: x >= CLOSED_BIT });
+let marks = null;                       // draws mapCodes
 let stale = false; // some markers far from the screen still show an older time
 /** all = false: only the places near the screen, unless the map is moving. */
 function paintMarkers(k, all) {
@@ -380,16 +424,18 @@ function paintMarkers(k, all) {
   const cloudy = grey(D, k);
   if (map.isMoving()) all = true;
   stale = !all;
+  let news = false;
   for (let i = 0; i < M.n; i++) {
     if (!all && !near[i] && i !== S.sel && mapCodes[i] !== 255) continue;
     let c = D.code(i, k);
-    if (i !== S.sel && (!matches(i, k) || !longEnough(i, k))) c = 9;
+    if (i !== S.sel && (!matches(i, k) || !longEnough(i, k))) c = HIDDEN;
     else {
       if (c === SUN && cloudy) c = GREY_SUN;
       if (H.at(i, k) === CLOSED) c += CLOSED_BIT;
     }
-    if (c !== mapCodes[i]) { mapCodes[i] = c; setFs(i, c); if (i === S.sel) selectionData(); }
+    if (c !== mapCodes[i]) { mapCodes[i] = c; news = true; if (i === S.sel) selectionData(); }
   }
+  if (news) marks.update();
 }
 function labelData(k) {
   if (!mapReady) return;
@@ -428,6 +474,7 @@ function initMap() {
   let ratio = devicePixelRatio;
   addEventListener('resize', () => { if (devicePixelRatio !== ratio) { ratio = devicePixelRatio; map.setPixelRatio(mapRatio()); } }); // zoom of the browser, other screen
   credits();
+  map.on('sourcedata', () => { labelsDue = true; });
   map.on('error', (ev) => console.warn('map:', ev.error?.message || ev));
   map.on('moveend', () => { updateView(); });
   map.on('movestart', (ev) => {
@@ -435,14 +482,12 @@ function initMap() {
     unpick(); // the user moves on: the name of a street in the search box is old now
     if (ev.originalEvent && S.street) { S.street = false; clearSearch(); }
   });
-  // After a lost WebGL context the map builds its style again, but without the feature states of the markers.
-  map.on('style.load', () => { if (mapReady) { mapCodes.fill(255); selectionData(); schedule(true); } });
+  // After a lost WebGL context the map builds its style again, but without the layer of the markers.
+  map.on('style.load', () => { if (mapReady) { restLabels(map.style); marks.attach('names'); selectionData(); schedule(true); } });
   // not "load": that one waits for the tiles, and a slow tile server must not hide the markers
   map.once('style.load', async () => {
-    await addStateImages(map);
-    const pts = { type: 'FeatureCollection', features: M.venues.map((v, i) => ({ type: 'Feature', id: i, geometry: { type: 'Point', coordinates: [v.lon, v.lat] }, properties: {} })) };
+    const pictures = await addStateImages(map);
     const empty = { type: 'FeatureCollection', features: [] };
-    map.addSource('places', { type: 'geojson', data: pts, buffer: 32 });
     map.addSource('names', { type: 'geojson', data: empty });
     map.addSource('marks', { type: 'geojson', data: empty });
     if (M.areas?.length) {
@@ -450,13 +495,9 @@ function initMap() {
       map.addLayer({ id: 'area', type: 'line', source: 'area', layout: { 'line-cap': 'round' }, paint: { 'line-color': '#1f6b4c', 'line-width': 2.5, 'line-dasharray': [2, 2.2], 'line-opacity': 0.75 } });
     }
     map.addLayer({ id: 'marks-ref', type: 'circle', source: 'marks', filter: ['!=', ['get', 'p'], 'sel'], paint: { 'circle-radius': ['match', ['get', 'p'], 'me', 8, 7], 'circle-color': '#1d3c8f', 'circle-stroke-color': '#fff', 'circle-stroke-width': 3 } });
-    // One layer for each state, the sun on top. The state is a feature state: a new time repaints, nothing is laid out again.
-    for (const c of [4, 0, 1, 2, 5, 3]) {
-      const big = c === SUN || c === GREY_SUN ? 1.12 : c === 0 ? 0.82 : c === SET ? 0.6 : 1, far = c === 0 || c === SET ? 0.62 : 1; // small dots where the places are dense
-      map.addLayer({ id: `st${c}`, type: 'symbol', source: 'places',
-        layout: { 'icon-image': `st${c}`, 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'icon-size': ['interpolate', ['linear'], ['zoom'], 12, 0.3 * big * far, 14.6, 0.64 * big * far, 15.8, 0.88 * big, 17, 1.05 * big, 19, 1.4 * big] },
-        paint: { 'icon-opacity': ['case', ['==', ['feature-state', 'c'], c], ['case', ['boolean', ['feature-state', 'm'], false], 0.36, 1], 0], 'icon-opacity-transition': { duration: 0 } } });
-    }
+    mapCodes = new Uint8Array(M.n).fill(255);
+    marks = new Markers(map, M.venues, mapCodes, pictures);
+    marks.attach();
     map.addLayer({ id: 'names', type: 'symbol', source: 'names', minzoom: 15.6,
       layout: { 'text-field': ['get', 'n'], 'text-font': ['Noto Sans Bold'], 'text-size': ['interpolate', ['linear'], ['zoom'], 15.6, 11.5, 18, 14], 'text-variable-anchor': ['top', 'left', 'right', 'bottom'], 'text-radial-offset': 0.95, 'text-justify': 'auto', 'text-max-width': 9, 'symbol-sort-key': ['get', 's'] },
       paint: { 'text-color': ['match', ['get', 's'], 0, '#14224d', '#3d4a73'], 'text-halo-color': 'rgba(255,255,255,.95)', 'text-halo-width': 1.8 } });
@@ -465,7 +506,7 @@ function initMap() {
     map.addLayer({ id: 'sel-icon', type: 'symbol', source: 'marks', filter: ['==', ['get', 'p'], 'sel'],
       layout: { 'icon-image': ['get', 'icon'], 'icon-allow-overlap': true, 'icon-size': ['interpolate', ['linear'], ['zoom'], 13, 0.8, 17, 1.15], 'text-field': ['get', 'n'], 'text-font': ['Noto Sans Bold'], 'text-size': 14, 'text-anchor': 'top', 'text-offset': [0, 1.6], 'text-max-width': 9, 'text-optional': true, 'text-allow-overlap': true },
       paint: { 'text-color': '#14224d', 'text-halo-color': '#fff', 'text-halo-width': 2 } });
-    mapCodes = new Uint8Array(M.n).fill(255);
+    restLabels(map.style);
     mapReady = true;
     selectionData();
     schedule(true);
@@ -474,12 +515,7 @@ function initMap() {
   });
   map.on('click', (ev) => {
     if (!mapReady || unpick()) return;
-    const r = 24, { x, y } = ev.point, near = [];
-    for (const f of map.queryRenderedFeatures([[x - r, y - r], [x + r, y + r]], { layers: ['st3'] })) { // every layer holds all places
-      if (f.id == null || mapCodes[f.id] === 9 || near.some((q) => q.i === f.id)) continue;
-      const v = M.venues[f.id], p = map.project([v.lon, v.lat]);
-      near.push({ i: f.id, d: Math.hypot(p.x - x, p.y - y) });
-    }
+    const { x, y } = ev.point, near = marks.at(x, y, 24);
     const ids = tapChoice(near);
     if (!ids.length || near.find((q) => q.i === ids[0]).d > 12) { // a tap on a name means that place
       const l = map.queryRenderedFeatures(ev.point, { layers: ['names'] })[0];
@@ -489,7 +525,7 @@ function initMap() {
     else if (ids.length) select(ids[0], { fly: false });
     else closePlace();
   });
-  map.on('mousemove', (ev) => { map.getCanvas().style.cursor = mapReady && map.queryRenderedFeatures([[ev.point.x - 8, ev.point.y - 8], [ev.point.x + 8, ev.point.y + 8]], { layers: ['st3'] }).length ? 'pointer' : ''; });
+  map.on('mousemove', (ev) => { map.getCanvas().style.cursor = mapReady && marks.at(ev.point.x, ev.point.y, 8 + sizeAt(SUN, map.getZoom()) / 2).length ? 'pointer' : ''; });
 }
 
 /** The credits of the map: closed at the start, and every link opens in a new tab. */
@@ -600,6 +636,7 @@ function select(i, { fly = true, push = true } = {}) {
     listEl.querySelector(`[data-i="${before}"]`)?.focus({ preventScroll: true });
   }
   selectionData();
+  readAhead();
   if (push && i >= 0 && before < 0) pushPlace();
   schedule(true);
 }
@@ -693,6 +730,21 @@ function readHash() {
 }
 
 // ---------- 3D view ----------
+/** Height tiles for a possible 3D view, only into the cache of the browser. The shadows of the map have most of them already: 0 to 3 are new,
+ *  at most about 0.6 MB. Without shadows on the map all would be new, so then nothing is loaded. */
+let aheadTimer;
+function readAhead() {
+  clearTimeout(aheadTimer);
+  const i = S.sel;
+  if (i >= 0) aheadTimer = setTimeout(() => {
+    if (S.sel !== i || view || S.mode === 'chair' || !S.shadows || !shadow?.stats?.ready || navigator.connection?.saveData) return;
+    // The same window as in scene3d.js: tiles of 512 cells at zoom 16, nearer than 384 cells.
+    const v = M.venues[i], s = Math.sin(v.lat * Math.PI / 180), x = (v.lon + 180) / 360 * 65536, y = (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * 65536;
+    for (let ty = Math.floor(y - 0.75); ty < y + 0.75; ty++) for (let tx = Math.floor(x - 0.75); tx < x + 0.75; tx++) {
+      if (Math.hypot(Math.max(0, tx - x, x - tx - 1), Math.max(0, ty - y, y - ty - 1)) < 0.75) fetch(new URL(`tiles/16/${tx}/${ty}.png`, document.baseURI), { priority: 'low' }).then((r) => r.arrayBuffer()).catch(() => {});
+    }
+  }, 1000);
+}
 let view = null, viewTurn = 0, viewTries = 0;
 /** Nothing of the 3D view is loaded before this call. push: a new entry in the history. */
 async function openView({ push = true, mode = S.mode } = {}) {
@@ -996,7 +1048,7 @@ async function start() {
     if (v3) openView({ push: false, mode: v3 });
   }
   // for the tests in tools/
-  window.__app = { S, M, wx, H, map, setTime, setDay, get D() { return D; }, get codes() { return mapCodes; }, get view() { return view; } };
+  window.__app = { S, M, wx, H, map, setTime, setDay, get D() { return D; }, get codes() { return mapCodes; }, get marks() { return marks; }, get half() { return half; }, get view() { return view; } };
   if (params.has('perf')) import(params.get('perf') === 'gpu' ? './perf-gpu.js' : './perf.js').then((m) => m.start(window.__app)); // measuring display for real devices
 }
 start();

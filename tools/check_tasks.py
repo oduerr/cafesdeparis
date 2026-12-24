@@ -223,7 +223,7 @@ def regressions(b):
     ok("6 25 December", "Feiertag" in p.inner_text("#note"), p.inner_text("#note"))
     p.screenshot(path=OUT / "holiday.png")
     # 8: the tile server never answers
-    p = page(b, wait=False, prep=lambda p: p.route("**/tiles.openfreemap.org/**", lambda r: None))
+    p = page(b, wait=False, hash_="#d=2026-06-15&t=17:00", prep=lambda p: p.route("**/tiles.openfreemap.org/**", lambda r: None))
     p.wait_for_timeout(3500)
     ok("8 markers and shadows while the tiles hang", p.evaluate("!!__app.codes && !!window.__shadow && __shadow.stats.ready"), p.evaluate("__shadow?.stats"))
     p.screenshot(path=OUT / "hang.png")
@@ -246,7 +246,7 @@ def regressions(b):
             r.abort() if seen[key] == 1 else r.continue_()
         return f
 
-    p = page(b, prep=lambda p: (p.route("**/opening_hours.min.mjs*", once("oh")), p.route("**/tiles/meta.json", once("meta"))))
+    p = page(b, hash_="#d=2026-06-15&t=17:00", prep=lambda p: (p.route("**/opening_hours.min.mjs*", once("oh")), p.route("**/tiles/meta.json", once("meta"))))
     p.wait_for_timeout(5500); p.evaluate("document.dispatchEvent(new Event('visibilitychange'))"); p.wait_for_timeout(1500)
     ok("14 opening hours load at the second try", p.evaluate("__app.H.done===__app.M.n") and seen["oh"] >= 2, seen)
     ok("15 shadows load at the second try", p.evaluate("__shadow.stats.ready") and seen["meta"] >= 2)
@@ -405,8 +405,8 @@ def last_review(b):
     ready = "window.__shadow && __shadow.stats.ready"
     # 1 lost WebGL context
     p = page(b, hash_=day); p.wait_for_function(ready)
-    states = "(() => { const c={}; for (let i=0;i<__app.M.n;i++) { const x=__app.map.getFeatureState({source:'places',id:i}).c; c[x]=(c[x]||0)+1 } return c })()"
-    suns = "__app.map.queryRenderedFeatures({layers:['st3']}).length"
+    states = "(() => { const c={}; for (let i=0;i<__app.M.n;i++) { const x=__app.codes[i]&15; c[x]=(c[x]||0)+1 } return c })()"
+    suns = "__app.marks.gl && __app.map.getLayer('places') ? __app.marks.count : 0"
     a, n = p.evaluate(states), p.evaluate(suns); p.screenshot(path=OUT / "before.png")
     p.evaluate("""async () => { const e=__app.map.painter.context.gl.getExtension('WEBGL_lose_context'); e.loseContext(); await new Promise(r=>setTimeout(r,500)); e.restoreContext(); await new Promise(r=>setTimeout(r,2500)) }""")
     p.wait_for_function(ready); p.wait_for_timeout(800)
@@ -736,7 +736,7 @@ def perf(b):
 
 # every marker compared with the list, computed from the data and not from app.js: [wrong, of these on the canvas, hidden by a filter]
 MARKERS = """async()=>{const {CLOSED}=await import(new URL('js/hours.js',document.baseURI)),{S,M,H,D,map}=__app,k=Math.min(287,Math.round(S.min/5)),b=map.getBounds();let n=0,seen=0,off=0;
-  for(let i=0;i<M.n;i++){const v=M.venues[i],f=map.getFeatureState({source:'places',id:i}),hide=i!==S.sel&&((S.kinds.size&&f.c===9)||(S.open&&H.at(i,k)===CLOSED));
+  for(let i=0;i<M.n;i++){const v=M.venues[i],x=__app.codes[i],f={c:x&15,m:x&16},hide=i!==S.sel&&((S.kinds.size&&f.c===9)||(S.open&&H.at(i,k)===CLOSED));
     if(hide){off++;if(f.c!==9)n++;continue}
     if(f.c!==D.code(i,k)||!!f.m!==(H.at(i,k)===CLOSED)){n++;if(b.contains([v.lon,v.lat]))seen++}}
   return [n,seen,off]}"""
@@ -783,6 +783,25 @@ def light(b):
     # frames without an end (the clock moves on)
     p.evaluate("__app.setTime(1100,false)"); p.wait_for_timeout(900)
     r = p.evaluate(MARKERS); ok("light: a frame without an end is completed", r[0] == 0, r)
+    # what is drawn is what the codes say, and a tap finds it
+    r = p.evaluate("(()=>{const m=__app.marks,c=__app.codes;let n=0;for(const x of c)if((x&15)<6)n++;const bad=[];for(let q=0;q<m.count;q+=6){const i=m.index[q]>>2;if(m.code4[i*4+3]!==c[i])bad.push(i)}return [m.count/6,n,bad.length,m.dirty]})()")
+    ok("light: every visible marker is drawn once, with its state", r[0] == r[1] > 100 and r[2] == 0 and not r[3], r)
+    r = p.evaluate("(()=>{const m=__app.marks,v=__app.M.venues;let far=0;for(let i=0;i<v.length;i+=7){const q=__app.map.project([v[i].lon,v[i].lat]),w=m._view();far=Math.max(far,Math.hypot(w.x+m.pos[i*2]*w.scale-q.x,w.y+m.pos[i*2+1]*w.scale-q.y))}return far})()")
+    ok("light: markers stand where the map has the place", r < 0.05, r)
+    # a slow phone: the map takes every second frame, but at the end everything agrees
+    if BROWSER == "chrome":
+        cdp = p.context.new_cdp_session(p); cdp.send("Emulation.setCPUThrottlingRate", {"rate": 20})
+        p.evaluate("async()=>{for(let i=0;i<70;i++){__app.setTime(500+i*5,false);await new Promise(requestAnimationFrame)}}")
+        r = p.evaluate("__app.half"); ok("light: slow phone: calm rhythm", r is True, r)
+        p.wait_for_timeout(1200)
+        r = p.evaluate(MARKERS); ok("light: slow phone: all markers agree when the finger rests", r[0] == 0, r)
+        r = p.evaluate("[__shadow._elevation,__app.D.el[169],document.querySelector('#time').textContent,document.querySelector('#slider').value]"); ok("light: slow phone: shadows, clock and slider agree", abs(r[0] - r[1]) < 0.01 and r[2] == "14:05" and r[3] == "845", r)
+        cdp.send("Emulation.setCPUThrottlingRate", {"rate": 1})
+    # height tiles for a possible 3D view, only when the place stays open and nobody saves data
+    AHEAD = "async(o)=>{const f=window.fetch,u=[];window.fetch=(x,...a)=>{u.push(String(x));return f(x,...a)};if(o.save)Object.defineProperty(navigator,'connection',{configurable:true,value:{saveData:true}});location.hash='#v='+encodeURIComponent(__app.M.venues[o.i].id)+'&d=2026-06-15&t=17:00';await new Promise(r=>setTimeout(r,o.ms));if(__app.S.sel!==o.i)u.push('not open');history.back();await new Promise(r=>setTimeout(r,1300));window.fetch=f;if(o.save)delete navigator.connection;return u.filter(x=>/tiles.16|not open/.test(x))}"
+    p.evaluate("__app.setTime(1020,true)"); p.wait_for_function("__shadow.stats.ready")
+    r = [p.evaluate(AHEAD, {"i": 200, "ms": 1800}), p.evaluate(AHEAD, {"i": 300, "ms": 400}), p.evaluate(AHEAD, {"i": 400, "ms": 1800, "save": True})]
+    ok("light: tiles ahead for 3D: after a second, not for a short look, not with saveData", 1 <= len(r[0]) <= 9 and "not open" not in r[0] and r[1] == [] and r[2] == [], r)
     # the list
     jump(14.6)
     rows = "document.querySelectorAll('#list .row').length"
@@ -798,6 +817,7 @@ def light(b):
         p.wait_for_timeout(600)
         ok(f"light: list {sheetpos}, scrolled {top}: whole while the finger rests", p.evaluate(rows) == full, p.evaluate(rows))
         p.mouse.up(); p.wait_for_timeout(200)
+        r = p.evaluate("(()=>{const u=document.querySelector('#list'),d=document.createElement('ul');d.innerHTML=u.rowsNow.join('');return d.innerHTML===u.innerHTML})()"); ok(f"light: list {sheetpos}, scrolled {top}: every row is up to date", r)
         r = p.evaluate(f"[{rows},document.querySelector('#scroll').scrollTop,document.querySelector('#list').style.minHeight]")
         ok(f"light: list {sheetpos}, scrolled {top}: the same place afterwards", r == [full, top, ""], r)
     p.evaluate("document.querySelectorAll('#list .row')[25].focus({preventScroll:true})"); i = p.evaluate("document.activeElement.dataset.i")

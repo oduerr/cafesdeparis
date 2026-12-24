@@ -172,6 +172,8 @@ async function course(f, title) {
   if (scene) {
     if (flight.length > 2) rows.push(summary('3D: Anflug', flight, whose));
     facts.push(['3D geladen, Bild steht', `${fix(opened, 0)} ms, ${fix(still, 0)} ms`], ['Bildfläche 3D', size(scene.canvas || $('#v3top canvas'))], ['3D-Stufe nach dem Anflug', scene.stats?.level ?? '–']);
+    const o = scene.stats?.open;
+    if (o) facts.push(['3D öffnen, ms', opening(o)]);
     track(scene.gl);
     say(`${title}: 4 von 6, 3D drehen`);
     const v = scene.getView();
@@ -188,12 +190,15 @@ async function course(f, title) {
   await wait(300);
   say(`${title}: 6 von 6, Stuhl nach 3D, Uhrzeit`);
   if (app.view) rows.push(await step('Stuhl nach 3D: Uhrzeit', 3500 * f, drag, drop));
-  facts.push(['Bildfläche Stuhl', size($('#v3chair'))]);
+  facts.push(['Bildfläche Stuhl', size($('#v3chair > canvas'))]);
   $('[data-m=top]')?.click(); // the next course starts with the same perspective
   $('#v3close')?.click();
   await wait(700);
   return { title, rows, facts };
 }
+
+/** What the opening of the scene consists of; the steps partly run at the same time. */
+const opening = (o) => ['compile', 'pipelines', 'picture', 'tiles', 'model', 'sun', 'all'].map((k) => `${k} ${o[k] ?? '–'}`).join(', ');
 
 async function measure() {
   if (running) return;

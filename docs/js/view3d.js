@@ -1,7 +1,7 @@
 // The optional 3D view of a place. app.js loads this file only after a tap on "3D"; nothing here runs before.
 // Two perspectives: from above (scene3d.js, WebGL2) and from the chair (chair.js, 2D canvas). Sun and shade always come from the list.
 import { STEP, STEPS, SUN, TREE, MIN_ELEVATION } from './model.js';
-import { curves, drawChair } from './chair.js';
+import { curves, Chair } from './chair.js';
 import { t, clock, esc, verdictHtml, viewText } from './views.js';
 import { ICONS } from './icons.js';
 
@@ -35,7 +35,7 @@ export class View3D {
   /** el: the empty section; onTime(min, final), onClose(), onFail(reason), onMode(mode, again): again = not the first perspective of this view */
   constructor(el, { model, base, mode, onTime, onClose, onFail, onMode }) {
     Object.assign(this, { el, model, base, mode, onTime, onClose, onFail, onMode, dead: false, scene: null, i: -1 });
-    el.innerHTML = `<div id="v3stage"><div id="v3top"></div><canvas id="v3chair" role="img"></canvas><p id="v3wait" role="status"></p></div>`
+    el.innerHTML = `<div id="v3stage"><div id="v3top"></div><div id="v3chair" role="img"></div><p id="v3wait" role="status"></p></div>`
       + `<div id="v3head"><div><h2 id="v3name" tabindex="-1"></h2><p id="v3state" class="verdict"></p></div><button type="button" id="v3close" aria-label="${t('close3d')}" title="${t('close3d')}">${ICONS.close}</button></div>`
       + `<div id="v3mode" role="group" aria-label="${t('perspective')}"><button type="button" data-m="top">${t('fromTop')}</button><button type="button" data-m="chair">${t('fromChair')}</button></div>`
       + '<div id="v3note" role="status" hidden></div>';
@@ -43,9 +43,16 @@ export class View3D {
     this.$('v3close').onclick = () => this.onClose();
     this.$('v3mode').onclick = (e) => { const b = e.target.closest('[data-m]'); if (b) this.setMode(b.dataset.m); };
     this.canvas = this.$('v3chair');
-    this.theme = { cache: {} };
+    this.chair = new Chair(this.canvas);
+    this.theme = {};
     this.reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    this.ro = new ResizeObserver((all) => { this.room = null; if (all.some((e) => e.target.id === 'v3stage')) this.scene?.resize(); this.draw(); });
+    this.ro = new ResizeObserver((all) => {
+      const old = this.room;
+      this.room = null;
+      if (all.some((e) => e.target.id === 'v3stage')) this.scene?.resize();
+      else if (old && this.mode === 'chair' && this.free().top <= old.top) { this.room = old; return; } // a shorter text during a drag changes nothing below
+      this.draw();
+    });
     for (const id of ['v3stage', 'v3head', 'v3mode']) this.ro.observe(this.$(id));
     this.drag();
   }
@@ -180,7 +187,7 @@ export class View3D {
       this.high = { of, top: r.top };
     }
     Object.assign(this.theme, this.room, { leaves: D.leaves, cloudy: n.grey(D, k), words: [t('east'), t('south'), t('west')] });
-    this.L = drawChair(this.canvas, { curves: this.curves, path: this.path, now: { az: n.az, el: n.el, state }, theme: gliding ? { ...this.theme, hold: true } : this.theme });
+    this.L = this.chair.draw({ curves: this.curves, path: this.path, now: { az: n.az, el: n.el, state }, theme: gliding ? { ...this.theme, hold: true } : this.theme });
     if (this.L && !this.theme.hold && !gliding) this.theme.camera = this.L.mid;
     const label = `${clock(k * STEP)}, ${this.$('v3state').textContent}`;
     if (this.canvas.getAttribute('aria-label') !== label) this.canvas.setAttribute('aria-label', label);
@@ -191,7 +198,7 @@ export class View3D {
     cancelAnimationFrame(this.gliding);
     this.ro.disconnect();
     this.stopScene();
-    for (const c of [this.canvas, this.theme.cache.canvas]) if (c) c.width = c.height = 0; // Safari keeps the memory of a canvas until its size is 0
+    this.chair.destroy();
     this.theme = this.curves = this.path = this.now = null;
     this.el.innerHTML = '';
   }
