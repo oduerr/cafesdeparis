@@ -107,5 +107,9 @@ z15 (1.57) and z14 (3.14). A pixel of z15 and z14 is one of the four pixels belo
 - `docs/js/chair.js`: `drawChair(canvas, {curves: {skyline, roofs, band}, path, now, theme})`: the view from the terrace chair. The skyline is the
   **median** of the five interpolated profiles (`all` layer; `solid` for "through bare branches"); 255 = always blocked. Only this
   definition agrees with the list.
+- `docs/js/here.js`: `spot({lat, lon, acc}, model, tilesUrl, name) → Promise<{M, lat, lon, acc, moved} | null>`: a `Model` with one venue (`me: true`)
+  and its own `points`, for the position of the user; `null` inside a large building. The profiles use the rules of `pipeline/horizon.py`: change both
+  together (`tests/js/here.test.js` compares them). `hasHeights(areas, pos)` must be true before, because tiles outside of the raster hold bare ground.
+  The position never goes into the address or into a request; only the tiles around it are loaded.
 - While the view is open the shadow layer of the map is hidden (`setVisible(false)`), which frees its memory after 2 s.
 - Colours of the sun path and the terrace always come from the list (`model.js` periods), never from the scene.

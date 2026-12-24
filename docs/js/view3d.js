@@ -37,7 +37,7 @@ export class View3D {
     Object.assign(this, { el, model, base, mode, onTime, onClose, onFail, onMode, dead: false, scene: null, i: -1 });
     el.innerHTML = `<div id="v3stage"><div id="v3top"></div><div id="v3chair" role="img"></div><p id="v3wait" role="status"></p></div>`
       + `<div id="v3head"><div><h2 id="v3name" tabindex="-1"></h2><p id="v3state" class="verdict"></p></div><button type="button" id="v3close" aria-label="${t('close3d')}" title="${t('close3d')}">${ICONS.close}</button></div>`
-      + `<div id="v3mode" role="group" aria-label="${t('perspective')}"><button type="button" data-m="top">${t('fromTop')}</button><button type="button" data-m="chair">${t('fromChair')}</button></div>`
+      + `<div id="v3mode" role="group" aria-label="${t('perspective')}"><button type="button" data-m="top">${t('fromTop')}</button><button type="button" data-m="chair">${t(model.venues[0].me ? 'fromHere' : 'fromChair')}</button></div>`
       + '<div id="v3note" role="status" hidden></div>';
     this.$ = (id) => el.querySelector(`#${id}`);
     this.$('v3close').onclick = () => this.onClose();
@@ -122,7 +122,7 @@ export class View3D {
     running(true);
     let scene = null;
     try {
-      const [points, { openScene }] = await Promise.all([loadPoints(new URL('data/points.json', this.base), this.model.meta.ids), import('./scene3d.js')]);
+      const [points, { openScene }] = await Promise.all([this.model.points || loadPoints(new URL('data/points.json', this.base), this.model.meta.ids), import('./scene3d.js')]);
       if (this.dead || this.starting !== turn) return;
       const free = this.free();
       scene = await openScene(this.$('v3top'), { tilesUrl: new URL('tiles/', this.base).href, lat: v.lat, lon: v.lon, points: points[i], reducedMotion: this.reduced, bare: !this.now.D.leaves, ...(heavy() && { level: 3 }), label: `${t('open3d')}: ${v.name}`, padding: { top: free.top + 18, bottom: free.bottom + 14 } }); // the hours stand outside of the arc

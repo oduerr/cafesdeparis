@@ -12,6 +12,7 @@ import { addStateImages, stateSvg, SKY, GREY_SUN } from './icons.js';
 import { PLACES } from './places.js';
 import { setLang, detectLang, getLang } from './i18n.js';
 import { Markers, sizeAt, HIDDEN, CLOSED_BIT } from './markers.js';
+import { position, hasHeights, spot } from './here.js';
 import * as V from './views.js';
 
 const { t, tn, esc } = V;
@@ -28,7 +29,7 @@ const S = {
   day: '', min: 720, follow: true,      // the selected time; follow = "now"
   sel: -1,                              // index of the open place
   kinds: new Set(), open: false, long: false,
-  ref: null,                            // {lon, lat, name, me}: distances are measured from here
+  ref: null,                            // {lon, lat, name, me, spot}: distances are measured from here; spot = the sun at the position of the user (here.js)
   mid: null,                            // {lon, lat}: middle of the visible map
   street: false,                        // the search box shows the name of a street
   v3: '', mode: 'top',                  // the 3D view: '' closed, 'top' or 'chair'; mode = the perspective for the next time
@@ -120,6 +121,9 @@ async function prepareHours() {
 const mLat = 111200, mLon = 111320 * Math.cos((PARIS.lat * Math.PI) / 180);
 const dist = (v) => (S.ref ? Math.hypot((v.lat - S.ref.lat) * mLat, (v.lon - S.ref.lon) * mLon) : null);
 
+/** What the verdict, the time bar and the 3D view are about: the open place, else the position of the user, else null. */
+const subject = () => (S.sel >= 0 ? { M, D, i: S.sel } : S.ref?.spot ? { M: S.ref.spot.M, D: S.ref.spot.M.day(S.day), i: 0 } : null);
+
 // ---------- list ----------
 /** D, k: day and step for the sun; kh: step for the opening hours (they differ after sunset). */
 function ranked(k, D, kh, late) {
@@ -165,6 +169,15 @@ function goals(k, sure) {
 function goal(k) {
   return (S.open && pickSunny(D, k, goals(k, true).filter((q) => q.d < 1200))) || pickSunny(D, k, goals(k, false));
 }
+/** The line about the position of the user, with the button for the 3D view. */
+function hereHtml(k) {
+  const o = S.ref;
+  if (!o?.me || o.spot === undefined) return '';
+  if (!o.spot) return `<p class="sub">${t(o.spot === null ? 'hereWait' : 'hereInside')}</p>`;
+  const s = subject();
+  if (s.i || s.M === M) return '';
+  return `<div class="vrow" id="here"><p class="verdict">${V.verdictHtml(s.D, 0, k, S.day === today(), grey)}</p>${V.button3d()}</div><p class="sub">${esc(t('hereAcc', { n: Math.max(5, Math.round(o.spot.acc / 5) * 5) }))}</p>`;
+}
 function headHtml(k) {
   const night = D.el[k] < MIN_ELEVATION, cloudy = grey(D, k);
   let n = 0, all = 0, off = 0, shut = 0;
@@ -175,7 +188,7 @@ function headHtml(k) {
     if (H.at(i, k) === CLOSED) shut++;
     else { n++; if (V.outOfSeason(M.venues[i], S.day)) off++; }
   }
-  const html = (big, sub, cta) => `<p class="big" tabindex="-1">${esc(big)}</p>${sub ? `<p class="sub">${esc(V.cap(sub))}</p>` : ''}${cta ? `<div class="ctas">${cta}</div>` : ''}`;
+  const html = (big, sub, cta) => `<p class="big" tabindex="-1">${esc(big)}</p>${sub ? `<p class="sub">${esc(V.cap(sub))}</p>` : ''}${cta ? `<div class="ctas">${cta}</div>` : ''}${hereHtml(k)}`;
   if (!all && !filtered() && S.mid) { // no data is not the same as shade
     const here = inArea(M.areas || [], S.mid.lon, S.mid.lat);
     return html(t(here ? 'noneHere' : 'noData'), here ? '' : t('noDataSub', { a: V.districts(M.areas.map((a) => a.name)) }), `<button class="cta plain" type="button" data-all><span>${t('toArea')}</span></button>`);
@@ -321,7 +334,9 @@ function frame(ts = performance.now()) {
   const k = stepNow();
   $('time').textContent = hhmm(Math.floor(S.min));
   bar.setTime(S.min);
-  bar.own = S.sel >= 0 ? D.raw.subarray(S.sel * STEPS, (S.sel + 1) * STEPS) : null; // the chart belongs to what the sheet shows
+  let sub = S.sel >= 0 || view ? subject() : null;
+  if (view && view.model !== sub?.M) { closeView(); sub = S.sel >= 0 ? sub : null; } // the position that it showed is gone
+  bar.own = sub ? sub.D.raw.subarray(sub.i * STEPS, (sub.i + 1) * STEPS) : null; // the chart belongs to what the sheet or the view shows
   bar.draw();
   skipped = half && !final && !view && !skipped;
   if (skipped) { schedule(false); return; } // the next frame brings the rest
@@ -332,7 +347,7 @@ function frame(ts = performance.now()) {
     const az = D.az[a] + turn * f, el = D.el[a] + (D.el[a + 1] - D.el[a]) * f;
     const on = S.shadows && !view;
     if (shadow && on !== shadowOn) shadow.setVisible(shadowOn = on); // the layer draws its own dusk for a low sun
-    if (view) view.update({ D, i: S.sel, k, az, el, grey, isToday: S.day === today() }); else shadow.setSun(az, el);
+    if (view) view.update({ D: sub.D, i: sub.i, k, az, el, grey, isToday: S.day === today() }); else shadow.setSun(az, el);
   }
   if (mapReady && !view) setDusk(map, D.el[k], !!shadow && S.shadows);
   // the list and the texts do not need every frame
@@ -350,8 +365,9 @@ function complete() {
   if (listPart && S.sel < 0) renderList(k, true);
 }
 function slow(k, final) {
+  const sub = S.sel >= 0 || view ? subject() : null;
   renderClock();
-  bar.setText(S.min, D.el[k] < MIN_ELEVATION ? t('nightText', { t: V.clock(S.min) }) : `${V.clock(S.min)}, ${S.sel >= 0 ? V.verdict(D, S.sel, k, S.day === today(), grey) : tn(grey(D, k) ? 'ifClear' : 'nSunThen', bar.counts[k])}`);
+  bar.setText(S.min, D.el[k] < MIN_ELEVATION ? t('nightText', { t: V.clock(S.min) }) : `${V.clock(S.min)}, ${sub ? V.verdict(sub.D, sub.i, k, S.day === today(), grey) : tn(grey(D, k) ? 'ifClear' : 'nSunThen', bar.counts[k])}`);
   if (view && !final && !sheet.wide.matches) return; // the 3D view covers the sheet
   const x = `${Math.min(100, Math.max(0, ((S.min / STEP - D.k0) / (D.k1 - D.k0)) * 100)).toFixed(2)}%`;
   if (x !== nowX) $('scroll').style.setProperty('--now', nowX = x); // only here: a variable at the root styles the whole page again
@@ -368,7 +384,7 @@ function writeHead(h) {
   if (h === headNow && !$('verdict')) return;
   const was = head.contains(document.activeElement) && document.activeElement;
   head.innerHTML = headNow = h;
-  if (was) (head.querySelector(`[data-${Object.keys(was.dataset)[0] || 'none'}]`) || head.querySelector('.big')).focus({ preventScroll: true });
+  if (was) ((was.id && head.querySelector(`#${was.id}`)) || head.querySelector(`[data-${Object.keys(was.dataset)[0] || 'none'}]`) || head.querySelector('.big')).focus({ preventScroll: true });
 }
 /** Tells a screen reader the new result, a moment after the last change. The slider already speaks for itself. */
 let liveTimer;
@@ -617,7 +633,7 @@ function showAll() {
 // ---------- selection and address ----------
 function select(i, { fly = true, push = true } = {}) {
   const before = S.sel;
-  if (i < 0) shutView();
+  if (i < 0 || (view && view.model !== M)) shutView();
   S.sel = i;
   unpick();
   sheet.needed = 0;
@@ -748,7 +764,7 @@ function readAhead() {
 let view = null, viewTurn = 0, viewTries = 0;
 /** Nothing of the 3D view is loaded before this call. push: a new entry in the history. */
 async function openView({ push = true, mode = S.mode } = {}) {
-  if (view || S.sel < 0) return;
+  if (view || !subject()) return;
   const turn = ++viewTurn, b = $('open3d'), busy = (on) => b.setAttribute('aria-busy', String(on));
   if (!push) S.v3 = mode; // the address already says so
   busy(true);
@@ -760,14 +776,16 @@ async function openView({ push = true, mode = S.mode } = {}) {
     return;
   }
   busy(false);
-  if (turn !== viewTurn || S.sel < 0) return;
+  const sub = subject();
+  if (turn !== viewTurn || !sub) return;
+  if (sub.M !== M) sub.M.venues[0].name = t('hereName');
   unpick();
   const el = $('view3d');
   el.hidden = false;
   document.body.classList.add('v3');
   S.v3 = mode;
   view = new m.View3D(el, {
-    model: M, base: document.baseURI, mode, onTime: setTime, onClose: closeView,
+    model: sub.M, base: document.baseURI, mode, onTime: setTime, onClose: closeView,
     onMode: (x, again) => { S.v3 = S.mode = x; saveHash(); if (again) hush(); },
     onFail: (e) => {
       S.mode = 'chair';
@@ -796,7 +814,7 @@ function shutView() {
   $('open3d')?.focus({ preventScroll: true });
 }
 function showView(mode) {
-  if (!mode || S.sel < 0) shutView();
+  if (!mode || !subject()) shutView();
   else if (view) view.setMode(mode);
   else openView({ push: false, mode });
 }
@@ -865,18 +883,27 @@ function choose(h) {
 const clearSearch = () => { $('q').value = ''; hits = []; renderHits(''); };
 
 function locate() {
-  if (!navigator.geolocation) return toast(t('locDenied'));
   const asked = S.sel;
-  navigator.geolocation.getCurrentPosition((p) => {
-    const o = { lon: p.coords.longitude, lat: p.coords.latitude, name: '', me: true }, b = M.box;
+  position().then((p) => {
+    const o = { lon: p.lon, lat: p.lat, name: '', me: true }, b = M.box;
     if (o.lon < b.w - 0.03 || o.lon > b.e + 0.03 || o.lat < b.s - 0.02 || o.lat > b.n + 0.02) return toast(t('locFar'));
     S.ref = o; S.street = false; clearSearch();
+    if (hasHeights(M.areas, p)) findSpot(o, p);
     $('locate').classList.add('on');
     selectionData();
     if (S.sel !== asked) { schedule(true); return; } // meanwhile the user opened a place: leave it open
     closePlace();
     flyTo(o, 15.6);
-  }, () => toast(t('locDenied')), { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 });
+  }, () => toast(t('locDenied')));
+}
+/** The sun at the position itself. o.spot: null while it is computed, false inside a large house, undefined without heights. */
+async function findSpot(o, p) {
+  o.spot = null;
+  try { o.spot = await spot(p, M, new URL('tiles/', document.baseURI), t('hereName')) || false; } catch (e) { console.warn('position:', e.message); o.spot = undefined; }
+  if (o.spot) { o.lat = o.spot.lat; o.lon = o.spot.lon; }
+  if (S.ref !== o) return;
+  selectionData();
+  schedule(true);
 }
 
 let toastTimer;

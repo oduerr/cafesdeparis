@@ -73,8 +73,9 @@ export function detailHead(v, i, D, k, isToday, grey) {
     + `<h2 class="big" id="dname" tabindex="-1">${esc(v.name)}</h2>`
     + `<button class="icb" id="share" type="button" aria-label="${t('share')}">${ICONS.share}</button></div>`
     + (outOfSeason(v, D.day) ? `<p class="sub" id="season">${t('offLong')}</p>` : '')
-    + `<div class="vrow"><p class="verdict" id="verdict">${verdictHtml(D, i, k, isToday, grey)}</p><button id="open3d" type="button" aria-label="${t('open3d')}" title="${t('open3d')}">${ICONS.cube}<span>3D</span></button></div>`;
+    + `<div class="vrow"><p class="verdict" id="verdict">${verdictHtml(D, i, k, isToday, grey)}</p>${button3d()}</div>`;
 }
+export const button3d = () => `<button id="open3d" type="button" aria-label="${t('open3d')}" title="${t('open3d')}">${ICONS.cube}<span>3D</span></button>`;
 export const verdictHtml = (D, i, k, isToday, grey = never, text = '') => `${stateSvg(D.code(i, k) === SUN && grey(D, k) ? GREY_SUN : D.code(i, k))}<span>${esc(text || verdict(D, i, k, isToday, grey))}</span>`;
 /** In the 3D view a day without any direct sun gets the reason that one can see there. */
 export const viewText = (D, i, isToday) => (D.periods(i).length || stretches(D, i, TREE).length || stretches(D, i, PARTIAL).length ? '' : t(isToday ? 'behindRoofs' : 'behindRoofsDay'));
