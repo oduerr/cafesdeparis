@@ -35,6 +35,7 @@ const S = {
 };
 let M, D, H, map, bar, sheet, shadow = null;
 let inView = null;                      // Uint8Array: place is in the visible part of the map
+let near = null;                        // Uint8Array: place is on the canvas of the map or close to it
 let mapCodes = null, mapReady = false;  // state that each marker shows now
 let wxTried = false;
 const wx = new Weather();
@@ -218,11 +219,20 @@ function chipsHtml() {
 }
 
 let listEl = null;
+let listPart = false, listFit = 0; // during a drag: only a part of the rows is there; how many rows reach the lower edge
+/** Counted once for each drag, because it needs the layout. */
+function rowsToEdge() {
+  const end = $('scroll').getBoundingClientRect().bottom, rows = listEl.children;
+  let n = 0, y = listEl.getBoundingClientRect().top;
+  for (; n < rows.length && y < end; n++) y = rows[n].getBoundingClientRect().bottom;
+  return n + Math.max(0, Math.ceil((end - y) / 60)) + 2;
+}
 function renderList(k, full) {
   const scroll = $('scroll');
   if (!listEl || !scroll.contains(listEl)) {
     scroll.innerHTML = `${chipsHtml()}<p class="note" id="note" hidden></p><ul id="list"></ul><div id="after"></div>`;
     listEl = $('list');
+    full = true;
   }
   if (sheet.pos === 'peek' && !sheet.wide.matches && !full) return;
   // after sunset the list shows the sun of the next day
@@ -231,7 +241,11 @@ function renderList(k, full) {
   const r = ranked(lk, LD, k, late);
   listEl.classList.toggle('late', late);
   const focus = document.activeElement?.dataset?.i;
-  listEl.innerHTML = r.slice(0, S.shown).map(([, i]) => V.rowHtml(M.venues[i], i, LD, lk, H, dist(M.venues[i]), k, grey)).join('');
+  const part = !full && !focus;
+  if (part && !listPart) { listFit = rowsToEdge(); listEl.style.minHeight = `${listEl.offsetHeight}px`; } // the list keeps its height: nothing jumps
+  else if (!part) listEl.style.minHeight = '';
+  listPart = part;
+  listEl.innerHTML = r.slice(0, part ? Math.min(S.shown, listFit) : S.shown).map(([, i]) => V.rowHtml(M.venues[i], i, LD, lk, H, dist(M.venues[i]), k, grey)).join('');
   if (focus) listEl.querySelector(`[data-i="${focus}"]`)?.focus({ preventScroll: true });
   const txt = [];
   if (S.open) {
@@ -268,7 +282,7 @@ function renderDetail(k, full) {
 }
 
 // ---------- frame ----------
-let raf = 0, needFinal = false, lastSlow = 0, slowTimer = 0;
+let raf = 0, needFinal = false, lastSlow = 0, slowTimer = 0, restTimer = 0, nowX = '', shadowOn = null;
 function schedule(final) {
   if (final) needFinal = true;
   raf ||= requestAnimationFrame(frame);
@@ -281,13 +295,15 @@ function frame() {
   bar.setTime(S.min, night ? t('nightText', { t: V.clock(S.min) }) : `${V.clock(S.min)}, ${S.sel >= 0 ? V.verdict(D, S.sel, k, S.day === today(), grey) : tn(grey(D, k) ? 'ifClear' : 'nSunThen', bar.counts[k])}`);
   bar.own = S.sel >= 0 ? D.raw.subarray(S.sel * STEPS, (S.sel + 1) * STEPS) : null; // the chart belongs to what the sheet shows
   bar.draw();
-  document.documentElement.style.setProperty('--now', `${Math.min(100, Math.max(0, ((S.min / STEP - D.k0) / (D.k1 - D.k0)) * 100)).toFixed(2)}%`);
-  if (!view) paintMarkers(k);
+  const x = `${Math.min(100, Math.max(0, ((S.min / STEP - D.k0) / (D.k1 - D.k0)) * 100)).toFixed(2)}%`;
+  if (x !== nowX) $('scroll').style.setProperty('--now', nowX = x); // only here: a variable at the root styles the whole page again
+  if (!view) paintMarkers(k, final);
   if (shadow || view) {
     const a = Math.min(STEPS - 2, Math.floor(S.min / STEP)), f = S.min / STEP - a;
     const turn = ((D.az[a + 1] - D.az[a] + 540) % 360) - 180; // around midnight the azimuth jumps from 360 to 0
     const az = D.az[a] + turn * f, el = D.el[a] + (D.el[a + 1] - D.el[a]) * f;
-    shadow?.setVisible(S.shadows && !view); // the layer draws its own dusk for a low sun
+    const on = S.shadows && !view;
+    if (shadow && on !== shadowOn) shadow.setVisible(shadowOn = on); // the layer draws its own dusk for a low sun
     if (view) view.update({ D, i: S.sel, k, az, el, grey, isToday: S.day === today() }); else shadow.setSun(az, el);
   }
   if (mapReady && !view) setDusk(map, D.el[k], !!shadow && S.shadows);
@@ -295,6 +311,15 @@ function frame() {
   const now = performance.now();
   clearTimeout(slowTimer);
   if (final || now - lastSlow > 110) { lastSlow = now; slow(k, final); } else slowTimer = setTimeout(() => schedule(false), 120);
+  clearTimeout(restTimer);
+  if (!final && (stale || listPart)) restTimer = setTimeout(complete, 400);
+}
+/** During a drag only what can be seen is brought up to date. This does the rest: 400 ms after the last frame, or before the map moves. */
+function complete() {
+  clearTimeout(restTimer);
+  const k = stepNow();
+  if (stale && !view) paintMarkers(k, true);
+  if (listPart && S.sel < 0) renderList(k, true);
 }
 function slow(k, final) {
   renderClock();
@@ -348,10 +373,15 @@ function renderDays() {
 /** What a marker shows: state 0 to 4, 5 = sunny but clouds expected, 9 = hidden; +16 = closed, drawn pale. */
 const CLOSED_BIT = 16;
 const setFs = (i, x) => map.setFeatureState({ source: 'places', id: i }, { c: x & 15, m: x >= CLOSED_BIT });
-function paintMarkers(k) {
+let stale = false; // some markers far from the screen still show an older time
+/** all = false: only the places near the screen, unless the map is moving. */
+function paintMarkers(k, all) {
   if (!mapReady) return;
   const cloudy = grey(D, k);
+  if (map.isMoving()) all = true;
+  stale = !all;
   for (let i = 0; i < M.n; i++) {
+    if (!all && !near[i] && i !== S.sel && mapCodes[i] !== 255) continue;
     let c = D.code(i, k);
     if (i !== S.sel && (!matches(i, k) || !longEnough(i, k))) c = 9;
     else {
@@ -376,6 +406,8 @@ function selectionData() {
   map.getSource('marks').setData({ type: 'FeatureCollection', features: [...(v ? [pt(v, 'sel')] : []), ...(S.ref ? [pt(S.ref, S.ref.me ? 'me' : 'ref')] : [])] });
 }
 
+/** More than 2 pixels for a point cannot be seen on a map, but cost up to twice the work. */
+const mapRatio = () => Math.min(2, devicePixelRatio || 1);
 function initMap() {
   let w = 180, s = 90, e = -180, n = -90;
   for (const v of M.venues) { w = Math.min(w, v.lon); e = Math.max(e, v.lon); s = Math.min(s, v.lat); n = Math.max(n, v.lat); }
@@ -384,7 +416,7 @@ function initMap() {
     map = new maplibregl.Map({
       container: 'map', style: basemapStyle(), center: [2.3812, 48.8652], zoom: 14.6, minZoom: 10.8, maxZoom: 19.5,
       maxBounds: [[w - 0.14, s - 0.12], [e + 0.14, n + 0.12]], attributionControl: false, dragRotate: false, pitchWithRotate: false, maxPitch: 0,
-      fadeDuration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 200,
+      fadeDuration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 200, pixelRatio: mapRatio(),
       locale: { 'Map.Title': t('title') },
     });
   } catch (err) {
@@ -393,10 +425,13 @@ function initMap() {
     return;
   }
   map.touchZoomRotate.disableRotation();
+  let ratio = devicePixelRatio;
+  addEventListener('resize', () => { if (devicePixelRatio !== ratio) { ratio = devicePixelRatio; map.setPixelRatio(mapRatio()); } }); // zoom of the browser, other screen
   credits();
   map.on('error', (ev) => console.warn('map:', ev.error?.message || ev));
   map.on('moveend', () => { updateView(); });
   map.on('movestart', (ev) => {
+    if (stale && !view) paintMarkers(stepNow(), true); // before anything new comes into view
     unpick(); // the user moves on: the name of a street in the search box is old now
     if (ev.originalEvent && S.street) { S.street = false; clearSearch(); }
   });
@@ -497,6 +532,7 @@ async function initShadow() {
     const { ShadowLayer } = await import('./shadow-layer.js');
     shadow = new ShadowLayer({ tilesUrl: 'tiles/', receiverHeight: 1.2 }) /* the same eye height as in the horizon profiles */;
     shadow.addTo(map, SHADOWS_BEFORE);
+    shadowOn = null;
     window.__shadow = shadow;
     schedule(true);
   } catch (e) { console.warn('no shadow layer:', e.message); shadow = null; }
@@ -504,11 +540,13 @@ async function initShadow() {
 
 /** Marks the places in the part of the map that nothing covers. */
 function updateView(quiet) {
-  if (!map) { inView.fill(1); return; }
+  if (!map) { inView.fill(1); near.fill(1); return; }
   const p = sheet.padding(), c = map.getContainer();
   const a = map.unproject([p.left, p.top]), b = map.unproject([c.clientWidth - p.right, c.clientHeight - p.bottom]);
+  const g = map.getBounds(), w = g.getWest(), e = g.getEast(), s = g.getSouth(), n = g.getNorth(), dx = (e - w) * 0.15, dy = (n - s) * 0.15; // a marker is wider than its point
   for (let i = 0; i < M.n; i++) {
     const v = M.venues[i];
+    near[i] = v.lon >= w - dx && v.lon <= e + dx && v.lat <= n + dy && v.lat >= s - dy ? 1 : 0;
     inView[i] = v.lon >= a.lng && v.lon <= b.lng && v.lat <= a.lat && v.lat >= b.lat ? 1 : 0;
   }
   const mid = map.unproject([(p.left + c.clientWidth - p.right) / 2, (p.top + c.clientHeight - p.bottom) / 2]);
@@ -831,6 +869,7 @@ function events() {
     else if (e.target.closest('#back')) closePlace();
     else if (e.target.closest('#share')) share();
   });
+  $('scroll').addEventListener('scroll', () => { if (listPart) complete(); }, { passive: true });
   $('scroll').addEventListener('click', (e) => {
     const row = e.target.closest('.row'), chip = e.target.closest('[data-f]');
     if (row) select(+row.dataset.i);
@@ -932,6 +971,7 @@ async function start() {
   performance.mark('data-ready');
   H = new Hours(M.venues);
   inView = new Uint8Array(M.n).fill(1);
+  near = new Uint8Array(M.n).fill(1);
   bar = new TimeBar($('bar'), setTime);
   const v = readHash(), v3 = readView();
   useDay();

@@ -41,8 +41,8 @@ export class View3D {
     this.canvas = this.$('v3chair');
     this.theme = { cache: {} };
     this.reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    this.ro = new ResizeObserver(() => { this.scene?.resize(); this.draw(); });
-    this.ro.observe(this.$('v3stage'));
+    this.ro = new ResizeObserver((all) => { this.room = null; if (all.some((e) => e.target.id === 'v3stage')) this.scene?.resize(); this.draw(); });
+    for (const id of ['v3stage', 'v3head', 'v3mode']) this.ro.observe(this.$(id));
     this.drag();
   }
 
@@ -81,6 +81,7 @@ export class View3D {
     for (const b of this.$('v3mode').children) b.setAttribute('aria-pressed', String(b.dataset.m === mode));
     this.$('v3top').hidden = mode !== 'top';
     this.canvas.hidden = mode !== 'chair';
+    this.room = null;
     this.wait(mode === 'top' && !this.scene);
     if (mode === 'top') this.startScene();
     this.draw();
@@ -152,7 +153,8 @@ export class View3D {
       this.scene.setSun({ az: n.az, el: n.el, state });
       return;
     }
-    Object.assign(this.theme, this.free(), { leaves: D.leaves, cloudy: n.grey(D, k), words: [t('east'), t('south'), t('west')] });
+    this.room ||= { ...this.free(), w: this.canvas.clientWidth, h: this.canvas.clientHeight }; // kept: reading it in each frame forces a layout
+    Object.assign(this.theme, this.room, { leaves: D.leaves, cloudy: n.grey(D, k), words: [t('east'), t('south'), t('west')] });
     this.L = drawChair(this.canvas, { curves: this.curves, path: this.path, now: { az: n.az, el: n.el, state }, theme: gliding ? { ...this.theme, hold: true } : this.theme });
     if (this.L && !this.theme.hold && !gliding) this.theme.camera = this.L.mid;
     const label = `${clock(k * STEP)}, ${this.$('v3state').textContent}`;

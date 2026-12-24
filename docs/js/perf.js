@@ -1,5 +1,5 @@
 // Measuring display for real devices. app.js loads it only with ?perf=1 in the address; nothing is ever sent anywhere.
-//   &dpr=1.5     pixel ratio of the map, the 3D scene and the chair
+//   &dpr=1.5     pixel ratio of the map, the 3D scene and the chair (without it the map has its usual limit)
 //   &level=0..3  quality level at which the 3D scene starts; &lock=1 keeps it there
 //   &shadows=0   map without the shadow layer
 // "Messung starten" drives a fixed course (Café Charbon, 15 June), then a short second one with fewer pixels.
@@ -127,9 +127,9 @@ async function device(gl) {
 
 // ---------- course ----------
 let app = null, box = null, hidden = false, running = false;
-function setDpr(x) {
+function setDpr(x, raw = false) {
   Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: () => x });
-  app.map?.setPixelRatio(x);
+  app.map?.setPixelRatio(raw ? x : Math.min(2, x)); // the limit of app.js
 }
 const say = (s) => { box.querySelector('p').textContent = s; };
 const size = (c) => (c ? `${c.width} x ${c.height}` : '–');
@@ -177,8 +177,9 @@ async function course(f, title) {
     if (s && opened == null) {
       opened = now() - t;
       const l = num('level');
-      if (l != null && 'level' in s) { s.level = Math.min(3, Math.max(0, Math.round(l))); if (s.stats) s.stats.level = s.level; s._bakeDirty = true; }
-      if (q.get('lock') === '1') s._doubts = 99;
+      // private fields of the scene; without them the switch does nothing, and the result says so
+      if (l != null && 'level' in s && '_bakeDirty' in s) { s.level = Math.min(3, Math.max(0, Math.round(l))); if (s.stats) s.stats.level = s.level; s._bakeDirty = true; } else if (l != null) facts.push(['Schalter level', 'ohne Wirkung']);
+      if (q.get('lock') === '1') { if ('_doubts' in s) s._doubts = 99; else facts.push(['Schalter lock', 'ohne Wirkung']); }
       longFrames = []; cur = null; stamp = -1; rec = { frames: [], who: {} };
       track(s.gl);
     }
@@ -223,14 +224,14 @@ async function measure() {
   let out;
   try {
     const gl = app.map?.painter?.context?.gl, dev = await device(gl), parts = [];
-    setDpr(first);
+    setDpr(first, num('dpr') != null);
     parts.push(await course(1, `Lauf 1, Pixel x ${first}`));
     setDpr(second);
     parts.push(await course(0.45, `Lauf 2 (kurz), Pixel x ${second}`));
     out = { dev, parts };
   } catch (e) { console.error(e); out = { dev: [['Fehler', String(e?.message || e)]], parts: [] }; }
   rec = null; gpu.clear();
-  setDpr(num('dpr') || realDpr);
+  setDpr(num('dpr') || realDpr, num('dpr') != null);
   app.S.shadows = shadows;
   go(hash || '#');
   running = false;
@@ -291,7 +292,7 @@ export function start(a) {
   box.id = 'perf';
   document.body.append(box);
   document.addEventListener('visibilitychange', () => { if (document.hidden) hidden = true; });
-  if (num('dpr')) setDpr(num('dpr'));
+  if (num('dpr')) setDpr(num('dpr'), true);
   if (q.get('shadows') === '0') { app.S.shadows = false; $('#shadows').setAttribute('aria-pressed', 'false'); app.setTime(null, false); } // not stored
   idle();
 }

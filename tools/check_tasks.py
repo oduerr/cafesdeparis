@@ -661,6 +661,97 @@ def perf(b):
     ok("perf: nothing is sent, no errors", not out and not p.errs, (out, p.errs))
 
 
+# every marker compared with the list, computed from the data and not from app.js: [wrong, of these on the canvas, hidden by a filter]
+MARKERS = """async()=>{const {CLOSED}=await import(new URL('js/hours.js',document.baseURI)),{S,M,H,D,map}=__app,k=Math.min(287,Math.round(S.min/5)),b=map.getBounds();let n=0,seen=0,off=0;
+  for(let i=0;i<M.n;i++){const v=M.venues[i],f=map.getFeatureState({source:'places',id:i}),hide=i!==S.sel&&((S.kinds.size&&f.c===9)||(S.open&&H.at(i,k)===CLOSED));
+    if(hide){off++;if(f.c!==9)n++;continue}
+    if(f.c!==D.code(i,k)||!!f.m!==(H.at(i,k)===CLOSED)){n++;if(b.contains([v.lon,v.lat]))seen++}}
+  return [n,seen,off]}"""
+
+
+def light(b):
+    """During a drag only what can be seen is updated. Nothing may stay old: markers, list, sheet."""
+    p = page(b, 412, 923, hash_="#d=2026-06-15&t=12:00", prep=sunny)
+    p.wait_for_function("window.__shadow && __shadow.stats.ready", timeout=20000)
+    jump = lambda z, lon=2.3812, lat=48.8652: (p.evaluate("([z,x,y])=>__app.map.jumpTo({zoom:z,center:[x,y]})", [z, lon, lat]), p.wait_for_timeout(500))
+    bar = p.locator("#bar").bounding_box()
+    x = lambda f: bar["x"] + bar["width"] * f
+    y = bar["y"] + 30
+    def drag(a, z, release=True):
+        p.mouse.move(x(a), y); p.mouse.down()
+        for i in range(25):
+            p.mouse.move(x(a + (z - a) * i / 24), y); p.wait_for_timeout(16)
+        p.wait_for_timeout(150)  # the last frame of the drag; the rest follows after 400 ms
+        if release:
+            p.mouse.up(); p.wait_for_timeout(300)
+    jump(16.6)
+    ok("light: map has at most 2 pixels for a point", p.evaluate("__app.map.getPixelRatio()") <= 2, p.evaluate("__app.map.getPixelRatio()"))
+    drag(0.3, 0.8, release=False)
+    r = p.evaluate(MARKERS); ok("light: in a drag only far markers wait", r[0] > 50 and r[1] == 0, r)
+    p.mouse.up(); p.wait_for_timeout(300)
+    r = p.evaluate(MARKERS); ok("light: after a drag all markers agree", r[0] == 0, r)
+    p.evaluate("__app.map.easeTo({zoom:14,duration:400})"); p.wait_for_timeout(900)
+    r = p.evaluate(MARKERS); ok("light: drag, then zoom out: all agree", r[0] == 0, r)
+    jump(16.6)
+    # the map moves while the finger is still down: checked in the first frames of the movement
+    for name, move in (("pan", "map.panBy([260,180],{duration:500})"), ("zoom out", "map.easeTo({zoom:14.2,duration:500})"), ("jump", "map.jumpTo({center:[2.40,48.86]})")):
+        drag(0.75, 0.35, release=False)
+        old = p.evaluate(MARKERS)[0]
+        r = p.evaluate("async()=>{const map=__app.map;" + move + ";const f=" + MARKERS + ";const a=await f();await new Promise(requestAnimationFrame);return [a,await f()]}")
+        ok(f"light: finger down, then {name}: all agree at once", old > 20 and r[0][0] == 0 and r[1][0] == 0, (old, r))
+        p.mouse.move(x(0.5), y); p.wait_for_timeout(60); p.mouse.move(x(0.6), y); p.wait_for_timeout(700)
+        r = p.evaluate(MARKERS); ok(f"light: {name}, drag goes on and rests: all agree", r[0] == 0, r)
+        p.mouse.up(); jump(16.6)
+    # real touch on the map after a drag, with a filter
+    p.click("[data-f=open]"); p.wait_for_timeout(300); drag(0.2, 0.95)
+    p.mouse.move(200, 250); p.mouse.down(); p.mouse.move(60, 120, steps=6)
+    r = p.evaluate(MARKERS); p.mouse.up(); ok("light: with the filter 'open', panned by hand", r[0] == 0 and r[2] > 0, r)
+    p.click("[data-f=open]"); jump(15)
+    # frames without an end (the clock moves on)
+    p.evaluate("__app.setTime(1100,false)"); p.wait_for_timeout(900)
+    r = p.evaluate(MARKERS); ok("light: a frame without an end is completed", r[0] == 0, r)
+    # the list
+    jump(14.6)
+    rows = "document.querySelectorAll('#list .row').length"
+    gap = "(()=>{const s=document.querySelector('#scroll').getBoundingClientRect(),r=[...document.querySelectorAll('#list .row')].at(-1).getBoundingClientRect();return Math.round(r.bottom-s.bottom)})()"
+    for top, sheetpos in ((0, "half"), (700, "half"), (900, "full")):
+        if sheetpos == "full":
+            p.click("#grip"); p.wait_for_timeout(500)
+        p.evaluate(f"document.querySelector('#scroll').scrollTop={top}"); p.wait_for_timeout(200)
+        full = p.evaluate(rows)
+        drag(0.35, 0.6, release=False)
+        r = p.evaluate(f"[{rows},{gap},document.querySelector('#scroll').scrollTop]")
+        ok(f"light: list {sheetpos}, scrolled {top}: fewer rows, no hole, no jump", r[0] < full and r[1] >= 0 and r[2] == top, (full, r))
+        p.wait_for_timeout(600)
+        ok(f"light: list {sheetpos}, scrolled {top}: whole while the finger rests", p.evaluate(rows) == full, p.evaluate(rows))
+        p.mouse.up(); p.wait_for_timeout(200)
+        r = p.evaluate(f"[{rows},document.querySelector('#scroll').scrollTop,document.querySelector('#list').style.minHeight]")
+        ok(f"light: list {sheetpos}, scrolled {top}: the same place afterwards", r == [full, top, ""], r)
+    p.evaluate("document.querySelectorAll('#list .row')[25].focus({preventScroll:true})"); i = p.evaluate("document.activeElement.dataset.i")
+    p.evaluate("__app.setTime(__app.S.min+1,false)"); p.wait_for_timeout(200)
+    ok("light: a row far down keeps the focus", p.evaluate("document.activeElement.dataset.i") == i, i)
+    p.click("#grip"); p.wait_for_timeout(500); p.click("#grip"); p.wait_for_timeout(500)
+    # the sheet
+    look = "(()=>{const s=document.querySelector('#sheet'),d=document.querySelector('#dock').getBoundingClientRect(),r=s.getBoundingClientRect();return {top:Math.round(r.top),gap:Math.round(d.top-r.bottom),h:s.offsetHeight,t:s.style.transform,i:s.style.height,scroll:document.querySelector('#scroll').scrollTop,cls:s.className}})()"
+    grip = lambda: p.locator("#grip").bounding_box()["y"] + 10
+    p.evaluate("document.querySelector('#scroll').scrollTop=300"); rest = p.evaluate(look)
+    g = grip(); p.mouse.move(200, g); p.mouse.down(); p.mouse.move(200, g - 60, steps=5); p.wait_for_timeout(60)
+    r = p.evaluate(look); ok("light: the sheet follows the finger", abs(r["top"] - (rest["top"] - 60)) <= 1 and r["gap"] <= 0, (rest, r))
+    p.mouse.move(200, g - 30, steps=3); p.mouse.up(); p.wait_for_timeout(500)
+    r = p.evaluate(look); ok("light: a short pull goes back to the same", r == rest, r)
+    p.mouse.move(200, g); p.mouse.down(); p.mouse.move(200, g - 300, steps=8); p.mouse.up(); p.wait_for_timeout(120); mid = p.evaluate(look); p.wait_for_timeout(500)
+    r = p.evaluate(look); ok("light: pulled up it lies full", r["h"] > rest["h"] + 100 and r["gap"] == 0 and not r["t"] and not r["i"] and r["scroll"] == 300 and "drag" not in r["cls"], (mid, r))
+    ok("light: a gap below never shows on the way", mid["gap"] <= 0, mid)
+    p.screenshot(path=OUT / "sheet-full.png")
+    g = grip(); p.mouse.move(200, g); p.mouse.down(); p.mouse.move(200, g + 700, steps=8); p.mouse.up(); p.wait_for_timeout(100)
+    p.click("#grip"); p.wait_for_timeout(700)  # a tap on the way
+    r = p.evaluate(look); ok("light: a tap on the way ends in a clean state", r["gap"] == 0 and not r["t"] and not r["i"] and "drag" not in r["cls"], r)
+    g = grip(); p.mouse.move(200, g); p.mouse.down(); p.mouse.move(200, g - 80, steps=4)
+    p.set_viewport_size({"width": 412, "height": 800}); p.wait_for_timeout(200); p.mouse.move(200, 300); p.mouse.up(); p.wait_for_timeout(600)
+    r = p.evaluate(look); ok("light: the window changes during the pull", r["gap"] == 0 and not r["t"] and not r["i"] and "drag" not in r["cls"], r)
+    ok("light: no errors", not p.errs, p.errs)
+
+
 def speed(b):
     for thr in (1, 4):
         p = page(b, hash_="#d=2026-06-15&t=12:00")
@@ -676,7 +767,7 @@ def speed(b):
     print("day table:", p.evaluate("(()=>{const t=performance.now();__app.M.day('2027-05-05');return performance.now()-t})()"), "ms; data ready, map ready:", p.evaluate("['data-ready','map-ready'].map(n=>Math.round(performance.getEntriesByName(n)[0].startTime))"), "ms")
 
 
-GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, polish, view3d, view3d_errors, perf, speed)
+GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, polish, view3d, view3d_errors, light, perf, speed)
 todo = ARGS[1:]
 if not todo:
     run = lambda g: subprocess.Popen([sys.executable, __file__, str(OUT / g), "--browser", BROWSER, *(["--stub"] if STUB else []), g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

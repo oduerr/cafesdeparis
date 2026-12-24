@@ -39,7 +39,9 @@ export class TimeBar {
       e.preventDefault();
       onChange(Math.min(this.k1 * STEP, Math.max(this.k0 * STEP, +this.input.value + d)), true);
     });
-    new ResizeObserver(() => this.draw()).observe(box);
+    const size = () => { this.size = { w: box.clientWidth, h: box.clientHeight }; }; // kept: reading it in each frame forces a layout
+    size();
+    new ResizeObserver(() => { size(); this.draw(); }).observe(box);
   }
 
   setDay(k0, k1) {
@@ -55,7 +57,7 @@ export class TimeBar {
   }
 
   draw() {
-    const w = this.box.clientWidth, h = this.box.clientHeight, dpr = Math.min(3, devicePixelRatio || 1);
+    const { w, h } = this.size, dpr = Math.min(3, devicePixelRatio || 1);
     if (!w) return;
     if (this.canvas.width !== Math.round(w * dpr) || this.canvas.height !== Math.round(h * dpr)) {
       this.canvas.width = Math.round(w * dpr); this.canvas.height = Math.round(h * dpr);

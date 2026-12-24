@@ -3,10 +3,13 @@ export class Sheet {
   constructor(el, { grip, head, scroll, dock, onResize }) {
     Object.assign(this, { el, grip, head, scroll, dock, onResize, pos: 'half' });
     this.wide = matchMedia('(min-width: 720px)');
-    let y0 = 0, h0 = 0, moved = false, id = null;
+    this.map = document.getElementById('map');
+    this.pulled = '';  // 'finger' while it is pulled, 'glide' on the way to its place
+    let y0 = 0, h0 = 0, moved = false, id = null, lim = null;
     const down = (e) => {
       if (this.wide.matches || e.button || (e.target.closest('button,a') && e.currentTarget !== grip)) return;
-      y0 = e.clientY; h0 = el.offsetHeight; moved = false; id = e.pointerId;
+      this.land();
+      y0 = e.clientY; h0 = el.offsetHeight; lim = this.heights(); moved = false; id = e.pointerId;
       e.currentTarget.setPointerCapture(id);
     };
     const move = (e) => {
@@ -14,19 +17,18 @@ export class Sheet {
       const d = y0 - e.clientY;
       if (!moved && Math.abs(d) < 6) return;
       moved = true;
-      el.classList.add('drag');
-      this.px(Math.max(this.heights().peek - 20, Math.min(this.heights().full, h0 + d)));
+      this.pull(Math.max(lim.peek - 20, Math.min(lim.full, h0 + d)), lim.full);
     };
     const up = (e) => {
       if (id !== e.pointerId) return;
       id = null;
-      el.classList.remove('drag');
       if (!moved) return;
-      const h = this.heights(), d = y0 - e.clientY, now = el.offsetHeight;
+      if (this.pulled !== 'finger') { this.set(this.pos); return; } // the window has changed meanwhile
+      const h = lim, d = y0 - e.clientY, now = this.h;
       const order = ['peek', 'half', 'full'];
       let best = order.reduce((a, b) => (Math.abs(h[b] - now) < Math.abs(h[a] - now) ? b : a));
       if (best === this.pos && Math.abs(d) > 40) best = order[Math.min(2, Math.max(0, order.indexOf(best) + Math.sign(d)))];
-      this.set(best);
+      this.glide(best);
       this.justDragged = true;
       setTimeout(() => { this.justDragged = false; }, 60);
     };
@@ -35,7 +37,7 @@ export class Sheet {
       t.addEventListener('pointerup', up); t.addEventListener('pointercancel', up);
     }
     grip.addEventListener('click', () => { if (!this.justDragged) this.set(this.pos === 'peek' ? 'half' : this.pos === 'half' ? 'full' : 'peek'); });
-    const again = () => this.set(this.pos);
+    const again = () => { this.land(); this.set(this.pos); };
     addEventListener('resize', again);
     this.wide.addEventListener('change', again);
     new ResizeObserver(() => this.set(this.pos, true)).observe(head); // quiet: a new text in the head is no new view, else the two call each other for ever
@@ -61,11 +63,49 @@ export class Sheet {
     if (this.pos === 'half') this.set('half');
   }
 
-  px(h) { document.documentElement.style.setProperty('--sheet', `${Math.round(h)}px`); }
+  px(h) {
+    const v = `${Math.round(h)}px`;
+    if (v === this.v) return;
+    this.v = v;
+    for (const el of [this.el, this.map]) el.style.setProperty('--sheet', v); // not at the root: that styles the whole page again
+  }
+
+  /** While it is pulled the sheet has its full height and is only shifted: no layout, no new list in each frame. */
+  pull(h, full) {
+    if (this.pulled !== 'finger') {
+      this.pulled = 'finger';
+      this.top = this.scroll.scrollTop; // a higher list can shorten the scroll position
+      this.el.classList.add('drag');
+      this.el.style.height = `${full}px`;
+      this.short = this.scroll.scrollTop < this.top;
+    }
+    this.h = h; this.full = full;
+    this.el.style.transform = `translateY(${Math.round(full - h)}px)`;
+  }
+  glide(pos) {
+    this.set(pos); // everything but the height
+    this.pulled = 'glide';
+    this.el.classList.remove('drag');
+    this.el.style.transform = `translateY(${Math.round(this.full - this.heights()[pos])}px)`;
+    this.timer = setTimeout(() => this.land(), 300);
+  }
+  /** The end: the real height again, without a visible change. */
+  land() {
+    if (!this.pulled) return;
+    clearTimeout(this.timer);
+    this.pulled = '';
+    this.el.classList.add('drag'); // no transition
+    this.el.style.transform = this.el.style.height = '';
+    if (!this.wide.matches) this.px(this.heights()[this.pos]);
+    if (this.short) this.scroll.scrollTop = this.top;
+    void this.el.offsetHeight;
+    this.el.classList.remove('drag');
+  }
 
   set(pos, quiet) {
+    if (this.pulled === 'glide' && !quiet) this.land();
     this.pos = pos;
-    if (!this.wide.matches) this.px(this.heights()[pos]);
+    if (!this.wide.matches && !this.pulled) this.px(this.heights()[pos]);
     document.body.classList.toggle('full', !this.wide.matches && pos === 'full');
     this.scroll.inert = !this.wide.matches && pos === 'peek';
     this.grip.setAttribute('aria-expanded', String(pos !== 'peek'));

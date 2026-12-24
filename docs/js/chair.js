@@ -150,10 +150,10 @@ function star(g, x, y, r) {
 /**
  * Draws the view and returns its layout (for dragging the time).
  * curves: see curves(); path: [{az, el, min, state, label}], state = sun | tree | shade | night;
- * now: {az, el, state}; theme: {leaves, cloudy, words: [east, south, west], top, bottom, camera, cache}
+ * now: {az, el, state}; theme: {leaves, cloudy, words: [east, south, west], top, bottom, w, h, camera, cache}
  */
 export function drawChair(canvas, { curves: c, path, now, theme }) {
-  const w = canvas.clientWidth, h = canvas.clientHeight, dpr = Math.min(2, devicePixelRatio || 1);
+  const { w = canvas.clientWidth, h = canvas.clientHeight } = theme, dpr = Math.min(2, devicePixelRatio || 1);
   if (!w || !h) return null;
   if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
   const g = canvas.getContext('2d'), L = layout(w, h, { path, curves: c, top: theme.top, bottom: theme.bottom, az: theme.hold ? null : now.az, camera: theme.camera });
