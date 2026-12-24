@@ -101,6 +101,8 @@ z15 (1.57) and z14 (3.14). A pixel of z15 and z14 is one of the four pixels belo
     changes to the chair.
   - Slow graphics: the scene times its frames in motion and lowers its quality in up to 3 steps, and carefully up again (`stats.level`, 0..3).
     `setQuality({level, lock})` or the options `level`, `lock`: fixed quality for tests. Never more than two pictures wait for the GPU.
+  - `pause()`, `resume()`: no drawing and no worker requests while the user sits on the chair; `setSun`, `setPath`, `setView` may be called meanwhile.
+    `stats.open`: ms of the opening `{compile, pipelines, picture, tiles, model, sun, all}`. Reason `'worker'` of `onError`: the shadow worker is silent.
   - Shadows are computed on the CPU in `scene3d-sun.js` (worker): one sweep over the heights away from the sun, no shadow pass on the GPU.
 - `docs/js/chair.js`: `drawChair(canvas, {curves: {skyline, roofs, band}, path, now, theme})`: the view from the terrace chair. The skyline is the
   **median** of the five interpolated profiles (`all` layer; `solid` for "through bare branches"); 255 = always blocked. Only this

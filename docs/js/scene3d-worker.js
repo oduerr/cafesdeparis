@@ -20,7 +20,7 @@ const S = 512;
 self.onmessage = (e) => {
   try {
     const out = build(e.data);
-    self.postMessage(out, [out.raw.buffer, out.houses.mesh, out.houses.index.buffer, out.floor.mesh, out.floor.index.buffer, out.lines.buffer, out.trees.buffer, out.ground.buffer]);
+    self.postMessage(out, [out.raw.buffer, out.houses.mesh, out.houses.index.buffer, out.floor.mesh, out.floor.index.buffer, out.lines.buffer, out.trees.buffer, out.ground.buffer, out.roof.buffer]);
   } catch (err) {
     self.postMessage({ error: String((err && err.stack) || err) });
   }
@@ -294,7 +294,7 @@ function build({ tiles, N, n, s, fx, fy, radius }) {
     }
     forced += earcut(loops, px, py, (a, b, c) => tri(corner(c, p), corner(b, p), corner(a, p)));
   }
-  const roofs = index.length / 3;
+  const roofs = index.length / 3, roof = cover(mesh.i16, index, n, s, cx, cy);
 
   // Walls, and the fine outline along eaves and house corners.
   const lines = [], posts = new Map();
@@ -346,12 +346,38 @@ function build({ tiles, N, n, s, fx, fy, radius }) {
   }
   const trees = crowns(h, g, kind, lab, inside, n, s, cx, cy, base);
   return {
-    raw, base, houses: pack(mesh, index), floor: pack(floor, under), lines: new Float32Array(lines), trees, ground: g, air: air(raw, g, greenery(kind, n), N, n, s),
+    raw, base, houses: pack(mesh, index), floor: pack(floor, under), lines: new Float32Array(lines), trees, ground: g, roof, air: air(raw, g, greenery(kind, n), N, n, s),
     stats: {
       ms: Math.round(performance.now() - t0), parts, pieces, forced, triangles: (index.length + under.length) / 3,
       ground: under.length / 3, roofs, walls: fronts, chimneys: chim.length, vertices: mesh.count + floor.count, edges: lines.length / 6, trees: trees.length / 8,
     },
   };
+}
+
+/** Height of the roofs of the model per cell, cm over base, 0 = none. The cells around a roof get its height too,
+ *  because the GPU smooths the light between the cells. */
+function cover(v, index, n, s, cx, cy) {
+  const out = new Uint16Array(n * n);
+  for (let t = 0; t < index.length; t += 3) {
+    const [a, b, c] = [index[t] * 8, index[t + 1] * 8, index[t + 2] * 8];
+    const xa = v[a] / 100 / s + cx - 0.5, ya = -v[a + 1] / 100 / s + cy - 0.5, xb = v[b] / 100 / s + cx - 0.5, yb = -v[b + 1] / 100 / s + cy - 0.5, xc = v[c] / 100 / s + cx - 0.5, yc = -v[c + 1] / 100 / s + cy - 0.5;
+    const area = (xb - xa) * (yc - ya) - (xc - xa) * (yb - ya);
+    if (Math.abs(area) < 1e-6) continue;
+    const x0 = Math.max(0, Math.ceil(Math.min(xa, xb, xc))), x1 = Math.min(n - 1, Math.floor(Math.max(xa, xb, xc)));
+    const y0 = Math.max(0, Math.ceil(Math.min(ya, yb, yc))), y1 = Math.min(n - 1, Math.floor(Math.max(ya, yb, yc)));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const p = ((x - xa) * (yc - ya) - (xc - xa) * (y - ya)) / area, q = ((xb - xa) * (y - ya) - (x - xa) * (yb - ya)) / area;
+        if (p < -1e-3 || q < -1e-3 || p + q > 1.001) continue;
+        out[y * n + x] = Math.max(out[y * n + x], v[a + 2] + (v[b + 2] - v[a + 2]) * p + (v[c + 2] - v[a + 2]) * q);
+      }
+    }
+  }
+  for (let k = 0; k < 2; k++) {
+    const old = out.slice();
+    for (let y = 1; y < n - 1; y++) for (let x = 1, i = y * n + 1; x < n - 1; x++, i++) if (!old[i]) out[i] = Math.max(old[i - 1], old[i + 1], old[i - n], old[i + n]);
+  }
+  return out;
 }
 
 /** Room for vertices that grows. */

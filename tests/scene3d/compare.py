@@ -19,7 +19,7 @@ RUN = """async ([mode, n, level]) => { const s = scene, A = new ArrayBuffer(6400
   const sync = () => { gl.bindFramebuffer(gl.FRAMEBUFFER, s.frame.fbo); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); };
   const run = (n, q0) => { const a = performance.now(); for (let q = 0; q < n; q++) {
       if (mode === 'sun') s.setSun({ az: 100 + (q + q0) % 40 * 4, el: 12 + (q + q0) % 30, state: 'sun' }); else s.setView({ bearing: (q + q0) * 12 % 360 });
-      if (s._put && mode === 'sun') { s._put({ id: 0, k: 1, tops: A, light: B }); s._free[1].pop(); }
+      if (s._put && mode === 'sun') { s._put({ id: 0, k: 1, tops: A, light: B, sun: s.sun, version: s._version }); (s._free.get ? s._free.get(1) : s._free[1]).pop(); }
       cancelAnimationFrame(s._raf); s._raf = 0; s._pass = 0; s._draw(performance.now()); } sync(); return (performance.now() - a) / n; };
   run(4, 0); C.calls = C.tri = 0; run(1, 3); const c = { ...C };
   const r = []; for (let i = 0; i < 5; i++) { r.push(run(n, 0)); await new Promise((f) => setTimeout(f, 5)); }

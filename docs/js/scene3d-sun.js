@@ -6,40 +6,56 @@
 //     shade(next) = max(shade(cell), height(cell)) - slope
 // So each cell is touched once, however long the shadows are.
 //
-// in : {raw, ground, N, n, base, s}   once: heights as in the tiles (N x N) and the ground (n x n, m)
-//      {id, az, el, k, buffers}       k = 1 or 2 values per cell and direction; buffers: old ones to use again
+// in : {raw, ground, roof, N, n, base, s}   once: heights as in the tiles (N x N), the ground (n x n, m) and the
+//                                     roofs of the model (n x n, cm over base, 0 = none)
+//      {id, az, el, k, buffers}       k = 0.5, 1 or 2 values per cell and direction; buffers: old ones to use again
 // out: {id, k, tops, light, ms}       RGBA8, (n k)²: tops: rg = solids, ba = trees, in 1/64 m over base - 20, high
 //                                     byte first; light: rg on the ground, ba on the roof, solids and trees each
 
 const LIFT = 12, RAD = Math.PI / 180;    // dm over the ground, as in the list
-let raw, turned, ground, roof, N, n, M, base, s;
+let base, full, half;                    // grids: {raw, turned, ground, roof, N, n, M, s}
 
 onmessage = ({ data: d }) => {
   if (d.raw) return start(d);
-  const t0 = performance.now(), size = (n * d.k) ** 2 * 4, [a, b] = d.buffers || [];
+  const t0 = performance.now(), size = (full.n * d.k) ** 2 * 4, [a, b] = d.buffers || [];
   const tops = new Uint32Array(a && a.byteLength === size ? a : size / 4), light = new Uint32Array(b && b.byteLength === size ? b : size / 4);
-  sweep(d.az, d.el, d.k, tops, light);
+  if (d.k < 1) sweep(half ||= coarse(full), d.az, d.el, 1, tops, light); else sweep(full, d.az, d.el, d.k, tops, light);
   postMessage({ id: d.id, k: d.k, tops: tops.buffer, light: light.buffer, ms: performance.now() - t0 }, [tops.buffer, light.buffer]);
 };
 
-function start(d) {
-  ({ raw, N, n, base, s } = d);
-  M = (N - n) >> 1;
-  turned = new Uint16Array(N * N);          // rows and columns exchanged: a sweep always runs along rows
-  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) turned[x * N + y] = raw[y * N + x];
-  ground = Float32Array.from(d.ground, (v) => v * 10);
-  // The roofs of the model are smooth and end at a straight eave: the highest cell next to each one counts.
-  roof = new Float32Array(n * n);
-  for (let y = 0; y < n; y++) {
-    for (let x = 0; x < n; x++) {
-      let top = 0;
-      for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) top = Math.max(top, raw[(y + M + j) * N + x + M + i] & 32767);
-      roof[y * n + x] = top + 4;
-    }
-  }
+function start({ raw, ground, roof, N, n, base: b, s }) {
+  base = b;
+  // Light on a roof counts at its height in the model, or at that of the cell if it is higher: as in the still picture.
+  const M = (N - n) >> 1, high = Float32Array.from(roof, (v, i) => (v ? Math.max(v / 10 + b * 10, raw[(((i / n) | 0) + M) * N + i % n + M] & 32767) + 5 : -1e4));
+  full = grid(raw, Float32Array.from(ground, (v) => v * 10), high, N, n, s);
 }
 
-function sweep(az, el, k, tops, light) {
+function grid(raw, ground, roof, N, n, s) {
+  const M = (N - n) >> 1, turned = new Uint16Array(N * N);          // rows and columns exchanged: a sweep always runs along rows
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) turned[x * N + y] = raw[y * N + x];
+  return { raw, turned, ground, roof, N, n, M, s };
+}
+
+/** Half as many cells per side, for the fastest level: the second highest of four, so that nothing grows much. */
+function coarse(g) {
+  const N = g.N / 2, n = g.n / 2, raw = new Uint16Array(N * N), ground = new Float32Array(n * n), roof = new Float32Array(n * n);
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const i = y * 2 * g.N + x * 2, four = [g.raw[i], g.raw[i + 1], g.raw[i + g.N], g.raw[i + g.N + 1]].sort((a, b) => (b & 32767) - (a & 32767));
+      raw[y * N + x] = four[1];
+    }
+  }
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      const i = y * 2 * g.n + x * 2;
+      ground[y * n + x] = g.ground[i];
+      roof[y * n + x] = Math.max(g.roof[i], g.roof[i + 1], g.roof[i + g.n], g.roof[i + g.n + 1]);
+    }
+  }
+  return grid(raw, ground, roof, N, n, g.s * 2);
+}
+
+function sweep({ raw, turned, ground, roof, N, n, M, s }, az, el, k, tops, light) {
   // Heights in dm. The sun is in the direction (x, y), y to the south; u = the longer one of the two axes.
   const x = Math.sin(az * RAD), y = -Math.cos(az * RAD), flip = Math.abs(x) > Math.abs(y);
   const du = flip ? x : y, dv = flip ? y : x, main = Math.abs(du), up = du > 0 ? 1 : -1;

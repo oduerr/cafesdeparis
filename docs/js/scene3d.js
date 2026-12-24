@@ -5,6 +5,7 @@
 //   scene.setSun({ az, el, state });                     // cheap: call it on every frame of a drag
 //   scene.setView({ bearing, pitch, distance });         // bearing = direction of view, 0 = to the north
 //   scene.setQuality({ level, lock });                   // 0 best … 3 fastest; lock: stays there. Also options of openScene
+//   scene.pause(); scene.resume();                       // nobody sees the scene: no drawing and no work
 //   scene.destroy();
 //
 // Where the picture comes from:
@@ -18,6 +19,8 @@
 // - Phones have GPUs that work in tiles: buffers are cleared or invalidated before use, and only the
 //   programs that open a view through the houses use discard.
 // - Never more than two pictures wait for the GPU (fences). If it is much too slow, the scene ends with onError.
+// - Every combination of program, vertex layout, blending and target is drawn once while the model is made: some
+//   phones compile there and not when the program is linked.
 //
 // Metres: x east, y north, z up over the lowest ground of the cut-out. Azimuth from north, clockwise.
 
@@ -26,15 +29,17 @@ const N = 768, INNER = 400;             // cells: heights that cast shadows (300
 const LIFT = 1.2;                       // the light is tested at this height, as in the list
 // Quality. In motion: move = share of the pixels per side, fast = one look-up of the shadow and no smoothing,
 // trees = steps to coarser crowns, edges = fine outlines. At rest: still = share of the pixels.
-// radius = share of the model that is drawn.
+// radius = share of the model that is drawn. sun = values of the shadow per cell and direction, in motion and at rest.
 const LEVELS = [
-  { move: 1, fast: 0, trees: 0, edges: true, still: 1, radius: 1 },
-  { move: 0.72, fast: 1, trees: 1, edges: true, still: 1, radius: 1 },
-  { move: 0.55, fast: 1, trees: 1, edges: true, still: 1, radius: 0.9 },
-  { move: 0.42, fast: 1, trees: 3, edges: false, still: 0.8, radius: 0.76 },
+  { move: 1, fast: 0, trees: 0, edges: true, still: 1, radius: 1, sun: [1, 2] },
+  { move: 0.72, fast: 1, trees: 1, edges: true, still: 1, radius: 1, sun: [1, 2] },
+  { move: 0.55, fast: 1, trees: 1, edges: true, still: 1, radius: 0.9, sun: [1, 2] },
+  { move: 0.42, fast: 1, trees: 3, edges: false, still: 0.8, radius: 0.76, sun: [0.5, 1] },
 ];
 const SLOW = 21;                        // ms from frame to frame: more is too slow
-const STUCK = [250, 200, 1500];         // ms for one picture: at rest, no more passes | in motion, to the last level at once, and the third one there ends the scene | two of these end it
+const LATE = 200, STUCK = 1500;         // ms for one picture: far too slow; a stall
+const CRAWL = 80, CAP = 60;             // ms: slower than this on the last level ends the scene; no browser caps the rate lower than this
+const SILENT = 3000;                    // ms without an answer of the shadow worker
 const CALM = 200;                       // ms after the last input until the picture is refined
 const REST = 15000;                     // ms without a change until the buffers of the frame go
 const TIMEOUT = 30000;
@@ -49,17 +54,29 @@ const mix3 = (a, b, t) => a.map((v, i) => mix(v, b[i], t));
 const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
 const dirOf = (az, el) => [Math.sin(az * RAD) * Math.cos(el * RAD), Math.cos(az * RAD) * Math.cos(el * RAD), Math.sin(el * RAD)];
 
+/** Gives the page a turn: opening must never hold it for long. */
+const turn = () => new Promise((ok) => setTimeout(ok));
+
 export async function openScene(container, options) {
   const o = { tilesUrl: 'tiles/', radius: 150, reducedMotion: false, bare: false, padding: {}, ...options };
   if (!Number.isFinite(o.lat) || !Number.isFinite(o.lon)) throw new Error('no place');
   const scene = new Scene(container, o);
   try {
     scene._prepare();                     // the shaders compile while the workers make the model
-    const model = await loadModel(o);
+    const warm = scene._warmUp();
+    warm.catch(() => {});                 // is reported below
+    const model = await loadModel(o), times = model.times, t0 = performance.now();
     await scene._startSun(model);
-    await scene._compiled();
-    scene._start(model);
+    times.sun = Math.round(performance.now() - t0);
+    await warm;
+    scene._paused = true;                 // no picture before the caller has set the sun
+    await turn();
+    await scene._start(model);
+    await scene._try();
     if (scene._failed) throw new Error(scene._failed);
+    scene._paused = false;
+    scene._dirty();
+    scene.stats.open = { ...scene._opening, ...times, all: Math.round(performance.now() - scene._born) };   // ms
   } catch (err) {
     scene.destroy();                      // canvas, labels, listeners and the memory of the GPU
     throw err;
@@ -82,7 +99,8 @@ async function loadModel(o) {
       if (Math.hypot(dx, dy) < N / 2) jobs.push({ x: tx * S - x0, y: ty * S - y0, url: `${base}${Z}/${tx}/${ty}.png` });
     }
   }
-  const workers = [];
+  // The script of the second worker loads while the first one works.
+  const builder = new Worker(new URL('./scene3d-worker.js', import.meta.url)), workers = [builder], t0 = performance.now();
   let timer;
   const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error('timeout')), TIMEOUT); });
   const ask = (w, msg, transfer) => new Promise((ok, no) => {
@@ -108,11 +126,10 @@ async function loadModel(o) {
     decoder.terminate();                  // its memory goes before the model needs some
     if (!tiles.length) throw new Error('no height data here');
     const s = EARTH * Math.cos(o.lat * RAD) / world, fx = gx - x0, fy = gy - y0;
-    const builder = new Worker(new URL('./scene3d-worker.js', import.meta.url));
-    workers.push(builder);
+    const t1 = performance.now();
     const model = await Promise.race([late, ask(builder, { tiles, N, n: INNER, s, fx, fy, radius: o.radius }, tiles.map((t) => t.buffer))]);
     if (model.error) throw new Error(model.error);
-    return { ...model, s, fx, fy };
+    return { ...model, s, fx, fy, times: { tiles: Math.round(t1 - t0), model: Math.round(performance.now() - t1) } };
   } finally {
     clearTimeout(timer);
     for (const w of workers) w.terminate();
@@ -138,12 +155,17 @@ class Scene {
     this.passes = touch && small ? 6 : 12;
     this._input = -1e4;
     this._times = [];                     // ms of the last frames in motion at this level
-    this._slow = this._calm = this._best = 0;
+    this._slow = [];                      // which of the last pictures were late because of the GPU
+    this._calm = this._best = 0;
     this._tick = 1e3;                     // shortest usual time between frames: the rhythm of the display
     this._skip = 0;
     this._fences = [];                    // pictures that the GPU has not finished
-    this._late = this._stuck = 0;
+    this._gpu = [];                       // ms the GPU needed for the last ones in motion at this level
+    this._late = this._stuck = this._good = this._hung = this._hangs = 0;
+    this._most = 99;                      // passes at rest that the GPU can do
     this._version = 0;                    // of the sun
+    this._born = performance.now();
+    this._opening = {};                   // ms of the steps, for measurements
     this.setQuality(o);
   }
 
@@ -155,9 +177,12 @@ class Scene {
     if (!gl) throw new Error('WebGL2 is not available');
     this._listen(canvas, 'webglcontextlost', (e) => { e.preventDefault(); this._fail('context lost'); });
     this._compile();
+    // Its script loads while the model is made.
+    const spare = this._spare = new Worker(new URL('./scene3d-sun.js', import.meta.url));
+    spare.onerror = () => { spare.terminate(); if (this._spare === spare) this._spare = null; };
   }
 
-  _start(model) {
+  async _start(model) {
     const { container, o } = this;
     this.model = model;
     this.stats = { ...model.stats, frames: 0, level: this.level, steps: [] };
@@ -174,7 +199,8 @@ class Scene {
     this.labels.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;font:650 13px/1 Archivo,system-ui,sans-serif;color:#14224d';
     container.append(this.labels);
 
-    this._createGl();
+    await this._createGl();
+    if (this._dead) return;
     this.view = { bearing: 0, pitch: 42, distance: 200, tx: 0, ty: 0, lift: 10 };
     this._controls();
     if (typeof ResizeObserver !== 'undefined') {
@@ -184,7 +210,7 @@ class Scene {
     this.resize();
     this._startView();
     this._dirty();
-    this._listen(document, 'visibilitychange', () => { this._fences.length = this._late = this._stuck = 0; this._last = this._drawn = 0; this._skip = 3; });
+    this._listen(document, 'visibilitychange', () => this._forget());
     if (gl.isContextLost()) throw new Error('context lost');
   }
 
@@ -194,9 +220,35 @@ class Scene {
     if (!Number.isFinite(az) || !Number.isFinite(el)) return;
     this.sun = { az, el, state: STATE[state] ? state : 'shade' };
     this._input = performance.now();
-    this._ray = null;
     this.stats.still = false;
-    this._ask(1);                         // the picture is drawn when the shadows are there
+    this._version++;
+    this._ask();                          // the picture is drawn when the shadows are there
+  }
+
+  /** Nobody sees the scene: nothing is drawn or computed. setSun, setPath and the others only take notes. */
+  pause() { this._paused = true; this._sleep(); }
+
+  resume() {
+    this._paused = false;
+    if (this._away || this._dead || this._failed || !this.gl) return;
+    this._forget();
+    this._input = -1e4;
+    if ((this._result || this.baked).version !== this._version) this._ask();
+    this._dirty();
+  }
+
+  _sleep() {
+    cancelAnimationFrame(this._raf);
+    this._raf = 0;
+    clearTimeout(this._rest);
+    this._rest = setTimeout(() => this._drop(), REST);
+  }
+
+  /** The times until now say nothing about the next picture. */
+  _forget() {
+    for (const f of this._fences) this.gl?.deleteSync(f.sync);
+    this._fences.length = this._late = this._stuck = this._last = this._drawn = this._looked = this._hung = 0;
+    this._skip = 3;
   }
 
   /** bare: the trees have no leaves on this day. */
@@ -235,7 +287,10 @@ class Scene {
   _setLevel(level) {
     this.level = level;
     this._times = [];
-    this._slow = this._calm = 0;
+    this._gpu = [];
+    this._slow = [];
+    this._calm = this._late = this._lazy = 0;
+    this._most = 99;
     this._skip = 2;
     if (this.stats) this.stats.level = level;
   }
@@ -248,7 +303,8 @@ class Scene {
   resize() {
     if (!this.gl) return;
     const w = this.container.clientWidth, h = this.container.clientHeight;
-    if (!w || !h) return;
+    if (!w || !h) { this._away = true; this._sleep(); return; }              // hidden
+    if (this._away) { this._away = false; if (this.W) { if (!this._paused) this.resume(); } else this._forget(); }
     const ratio = Math.min(window.devicePixelRatio || 1, 2.5, Math.sqrt(MAX_PIXELS / (w * h)));
     const W = Math.max(1, Math.round(w * ratio)), H = Math.max(1, Math.round(h * ratio));
     if (W === this.W && H === this.H && w === this.w && h === this.h) return;
@@ -269,8 +325,9 @@ class Scene {
     if (this._dead) return;
     this._dead = true;
     cancelAnimationFrame(this._raf);
-    clearTimeout(this._rest);
+    clearTimeout(this._rest); clearTimeout(this._look); clearTimeout(this._dog);
     this._observer?.disconnect();
+    this._spare?.terminate();
     this._sunWorker?.terminate();
     for (const [t, type, f, opt] of this._listeners) t.removeEventListener(type, f, opt);
     this._listeners = [];
@@ -561,7 +618,7 @@ class Scene {
 
   /** The ray: from the sun to the terrace, or to the obstacle and dotted from there. */
   _makeRay() {
-    const { az, el, state } = this.sun;
+    const { az, el, state } = this.lit;
     const seg = [];
     this._hit = null;
     if (el > 0 && state !== 'night') {
@@ -652,21 +709,85 @@ class Scene {
       ground: compile(MESH_VS, SURFACE + GROUND_FS), house: compile(MESH_VS, house), tree: compile(TREE_VS, tree),
       wire: compile(WIRE_VS, WIRE_FS), line: compile(LINE_VS, LINE_FS), dot: compile(DOT_VS, DOT_FS), sky: compile(FULL_VS.replace('0.0, 1.0)', '1.0, 1.0)'), SKY_FS), copy: compile(FULL_VS, COPY_FS),
     };
-    // Only used when a house stands before the terrace, or for trees without leaves: nobody waits for these.
-    this.late = { house: compile(MESH_VS, house, '#define CUT'), tree: compile(TREE_VS, tree, '#define CUT') };
-    for (const [name, q] of [...Object.entries(this.prog), ...Object.entries(this.late).map(([k, q]) => [`${k}-cut`, q])]) q.p.__name = name;   // for tests
+    // For a view through the houses, and for trees without leaves.
+    this.prog['house-cut'] = compile(MESH_VS, house, '#define CUT');
+    this.prog['tree-cut'] = compile(TREE_VS, tree, '#define CUT');
+    for (const [name, q] of Object.entries(this.prog)) q.p.__name = name;   // for tests
   }
 
-  async _compiled() {
-    const gl = this.gl, ext = gl.getExtension('KHR_parallel_shader_compile'), t0 = performance.now();
-    if (ext) while (performance.now() - t0 < 8000 && !Object.values(this.prog).every((q) => gl.getProgramParameter(q.p, ext.COMPLETION_STATUS_KHR))) await new Promise((ok) => setTimeout(ok, 4));
-    Object.values(this.prog).forEach((q) => this._link(q));
+  /** Waits until a program is ready, without stopping the page. */
+  async _compiled(q) {
+    const gl = this.gl, ext = gl.getExtension('KHR_parallel_shader_compile');
+    while (ext && !this._dead && performance.now() - this._born < 15000 && !gl.getProgramParameter(q.p, ext.COMPLETION_STATUS_KHR)) await new Promise((ok) => setTimeout(ok, 4));
+    if (!this._dead) this._link(q);
   }
 
-  /** Can this program be used without waiting? */
-  _ready(q) {
-    const { gl } = this, ext = gl.getExtension('KHR_parallel_shader_compile');
-    return !!q.u || !ext || gl.getProgramParameter(q.p, ext.COMPLETION_STATUS_KHR);
+  /** Draws every combination of program and state once, with a model of one triangle on a target of 8 x 8, by the
+   *  same code as the real pictures. One after the other, so that the page stays alive. */
+  async _warmUp() {
+    for (const q of Object.values(this.prog)) { await turn(); await this._compiled(q); if (this._dead) return; }
+    this._opening.compile = Math.round(performance.now() - this._born);
+    const gl = this.gl, tiny = { mesh: new ArrayBuffer(48), index: new Uint16Array(3), chunks: [[0, 0, 3]], rings: new Array(32).fill(3) }, real = { model: this.model, center: this.center };
+    this._load({ houses: tiny, floor: tiny, lines: new Float32Array(6), trees: new Float32Array(8) });
+    this._fill(this.over.lines, [new Array(11).fill(0)]);
+    this._fill(this.over.dots, [new Array(10).fill(0)]);
+    const four = (format, filter) => this._texture(format, 4, 4, 0, 0, null, filter);
+    this.tex = { height: four(gl.R16UI), air: four(gl.RG8, gl.LINEAR) };
+    this.baked = { k: 1, tops: four(gl.RGBA8), light: four(gl.RGBA8, gl.LINEAR) };
+    Object.assign(this, { model: { fx: 0, fy: 0, s: 1, base: 0 }, center: [0, 0, 0], lit: this.sun, w: 8, h: 8, W: 8, H: 8, fw: 8, fh: 8, ratio: 1 });
+    await this._settle();
+    if (this._dead) return;
+    this._targets();
+    const cam = { mvp: new Float32Array(16), eye: [0, 0, 9], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
+    const jobs = [...['house', 'tree', 'ground', 'house-cut', 'tree-cut', 'sky', 'wire', 'dot'].map((n) => () => this._scene(cam, 0, n)),
+      () => this._scene(cam, 1, 'line'), () => this._add(2), () => this._show(0)];
+    let spent = 0;
+    for (const job of jobs) {
+      job();
+      spent += await this._settle();
+      if (this._dead) return;
+      if (spent > 20000) throw new Error('too slow');
+    }
+    this._opening.pipelines = Math.round(spent);
+    this._drop();
+    Object.assign(this, real, { baked: null, W: 0, H: 0, w: 0, h: 0 });
+  }
+
+  /** Waits until the GPU has done everything, without stopping the page; ms. exact: asks as often as possible. */
+  async _settle(exact) {
+    const gl = this.gl, sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0), { port1, port2 } = new MessageChannel();
+    gl.flush();
+    let ms = 0;
+    for (let last = performance.now(); sync && ms < 20000 && gl.clientWaitSync(sync, 0, 0) === gl.TIMEOUT_EXPIRED;) {
+      await new Promise((ok) => { if (exact && ms < 60) { port1.onmessage = ok; port2.postMessage(0); } else setTimeout(ok, 4); });
+      if (this._dead) break;
+      if (this._failed) throw new Error(this._failed);
+      const now = performance.now();
+      if (!document.hidden) ms += Math.min(now - last, 500);
+      last = now;
+    }
+    port1.close();
+    if (!this._dead) gl.deleteSync(sync);
+    return ms;
+  }
+
+  /** Phones start one level lower. Three pictures of the best level, that nobody sees, tell if that is needed. */
+  async _try() {
+    if (this.level !== 1 || this.lock || Number.isFinite(this.o.level) || !this.W || document.hidden || this._failed) return;
+    const ms = [];
+    this._targets();
+    if (this._failed) return;
+    this._setLevel(0);
+    this.fw = this.W; this.fh = this.H;
+    for (let k = 0; k < 4 && !(ms[0] > 60 || ms[1] > 40); k++) {
+      this._scene(this._matrix(this.view, [0, 0]), 0);
+      ms.push(await this._settle(true));
+      if (this._dead) return;
+    }
+    const m = this._opening.picture = Math.round(middle(ms.slice(1).concat(ms.length < 2 ? ms : [])) * 10) / 10;
+    if (m < 9) return;
+    this._setLevel(1);
+    if (m > 20) this._best = 1;           // no sense in trying it later
   }
 
   /** Looks at the result of the compiler; waits if it is not ready. */
@@ -681,7 +802,7 @@ class Scene {
     q.sh.forEach((x) => gl.deleteShader(x));
   }
 
-  _createGl() {
+  async _createGl() {
     const gl = this.gl, m = this.model;
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     this.tex = {
@@ -689,7 +810,20 @@ class Scene {
       air: this._texture(gl.RG8, INNER / 2, INNER / 2, gl.RG, gl.UNSIGNED_BYTE, m.air, gl.LINEAR),
     };
     this._put(this._result);
+    await turn();
+    if (this._dead) return;
+    this._load(m);
 
+    // Everything is on the GPU now; the raw heights and the ground stay for the ray, the roofs for a new worker.
+    m.houses = m.floor = m.lines = m.trees = m.air = null;
+    await this._settle();                 // else the question for errors stops the page until all is done
+    if (this._dead) return;
+    if (gl.isContextLost()) throw new Error('context lost');
+    if (gl.getError() === gl.OUT_OF_MEMORY) throw new Error('not enough memory');
+  }
+
+  _load(m) {
+    const gl = this.gl;
     // The model, in chunks with 16 bit indices.
     const load = (part) => {
       const vb = this._keep('Buffer', gl.createBuffer()), ib = this._keep('Buffer', gl.createBuffer());
@@ -711,13 +845,11 @@ class Scene {
     };
     this.floor = load(m.floor);
     this.houses = load(m.houses);
-    // Outlines: a set of quads for the still picture, plain lines over the same buffer in motion.
-    this.edges = this._set([3, 3], 1, m.lines);
-    const wire = this._keep('VertexArray', gl.createVertexArray());
-    gl.bindVertexArray(wire);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.edges.buffer);
-    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
-    this.edges.wire = wire;
+    // Outlines: quads for the still picture, in the same layout as the other lines; plain lines in motion.
+    const quads = new Float32Array(m.lines.length / 6 * 11);
+    for (let i = 0; i * 6 < m.lines.length; i++) { quads.set(m.lines.subarray(i * 6, i * 6 + 6), i * 11); quads.set([0.2, 0.2, 0.3, 0.34, 1], i * 11 + 6); }
+    this.edges = this._set([3, 3, 4, 1], 1, quads);
+    this.wires = this._set([3], 0, m.lines);
     this.over = { lines: this._set([3, 3, 4, 1], 1), dots: this._set([4, 4, 2], 1) };
 
     // Crowns: the half that looks to the camera, finer near the terrace.
@@ -744,11 +876,6 @@ class Scene {
     });
     gl.bindVertexArray(null);
     this.empty = this._keep('VertexArray', gl.createVertexArray());
-
-    // Everything is on the GPU now; the raw heights and the ground stay for the ray.
-    m.houses = m.floor = m.lines = m.trees = m.air = null;
-    if (gl.isContextLost()) throw new Error('context lost');
-    if (gl.getError() === gl.OUT_OF_MEMORY) throw new Error('not enough memory');
   }
 
   _texture(format, w, h, f, type, data, filter = this.gl.NEAREST) {
@@ -820,51 +947,68 @@ class Scene {
 
   /** Starts the worker of the shadows and waits for the first ones. */
   async _startSun(model) {
-    const w = this._sunWorker = new Worker(new URL('./scene3d-sun.js', import.meta.url));
-    w.postMessage({ raw: model.raw, ground: model.ground, N, n: INNER, base: model.base, s: model.s });
-    this._free = { 1: [], 2: [] };
+    this._free = new Map(LEVELS.flatMap((l) => l.sun).map((k) => [k, []]));
+    this._silences = 0;
+    if (this._failed) throw new Error(this._failed);
     await new Promise((ok, no) => {
-      const timer = setTimeout(() => no(new Error('timeout')), 10000);
-      this._first = () => { clearTimeout(timer); ok(); };
-      w.onmessage = ({ data }) => this._answer(data);
-      w.onerror = (e) => { no(new Error(e.message || 'worker')); this._fail('worker'); };
-      this._ask(1);
+      this._first = (error) => { this._first = null; if (error) no(new Error(error)); else ok(); };
+      this._newSun(model);
     });
   }
 
-  /** Asks for the shadows of the present sun; k = 2 for the picture at rest. One question at a time, the newest counts. */
-  _ask(k) {
-    if (k === 1) this._version++;
-    if (!this._sunWorker) return;
-    if (this._asked) { this._again = Math.max(k === 1 ? 1 : 0, this._again || 0); return; }
-    const { az, el } = this.sun, buffers = this._free[k].pop();
-    this._asked = { id: this._version, k };
-    this._sunWorker.postMessage({ id: this._version, k, az, el, buffers }, buffers || []);
+  _newSun(model) {
+    this._sunWorker?.terminate();
+    const w = this._sunWorker = this._spare || new Worker(new URL('./scene3d-sun.js', import.meta.url));
+    this._spare = null;
+    this._asked = null;
+    w.onmessage = ({ data }) => { if (w === this._sunWorker) this._answer(data); };
+    w.onerror = () => { if (w === this._sunWorker) this._silent(model); };
+    w.postMessage({ raw: model.raw, ground: model.ground, roof: model.roof, N, n: INNER, base: model.base, s: model.s });
+    this._ask(false, model);
+  }
+
+  /** No answer, or an error: one new worker, then the end. */
+  _silent(model) {
+    clearTimeout(this._dog);
+    if (this._dead || this._failed) return;
+    if (++this._silences < 2) { this._newSun(model); return; }
+    this._sunWorker.terminate();
+    if (this._first) this._first('worker'); else this._fail('worker');
+  }
+
+  /** Asks for the shadows of the present sun. One question at a time; after the answer the newest sun counts. */
+  _ask(rest = false, model = this.model) {
+    if (!this._sunWorker || this._asked || this._paused || this._away) return;
+    const sun = this.sun, k = LEVELS[this.level].sun[rest ? 1 : 0], buffers = this._free.get(k).pop();
+    this._asked = { rest, sun, version: this._version };
+    this._sunWorker.postMessage({ id: this._version, k, az: sun.az, el: sun.el, buffers }, buffers || []);
+    // After a hang of the page the answer may lie in the queue behind this timer: look a second time.
+    clearTimeout(this._dog);
+    this._dog = setTimeout(() => { this._dog = setTimeout(() => this._silent(model), 300); }, SILENT);
   }
 
   _answer(d) {
+    clearTimeout(this._dog);
+    const { rest, sun, version } = this._asked;
     this._asked = null;
-    const again = this._again;
-    this._again = 0;
+    this._silences = 0;
     if (this._dead || this._failed) return;
-    if (d.k === 1 || d.id === this._version) {
-      if (this._result) this._free[this._result.k].push([this._result.tops, this._result.light]);
-      this._result = d;
+    const newest = version === this._version;
+    if (!rest || newest) {
+      if (this._result) this._free.get(this._result.k).push([this._result.tops, this._result.light]);
+      this._result = Object.assign(d, { sun, version });
     }
-    if (again) this._ask1();
-    if (this._first) { this._first(); this._first = null; return; }
-    if (d.k === 1) this._dirty();
-    else if (this._result === d) { this._pass = Math.min(this._pass, 1); this._schedule(); }     // the mean starts again
+    if (this._first) { this._first(); return; }
+    if (!newest) this._ask();
+    if (!rest) this._dirty();
+    else if (newest) { this._pass = Math.min(this._pass, 1); this._schedule(); }     // the mean starts again
   }
 
-  /** The same sun as in the last call of setSun, that had to wait. */
-  _ask1() { this._version--; this._ask(1); }
-
-  /** Shadows from the worker to the GPU. Two sets of textures take turns, so that no picture on its way must wait. */
+  /** Shadows from the worker to the GPU. In motion three sets of textures take turns: two pictures may be on their
+   *  way, so the third set is free. At rest nothing is on its way. */
   _put(d) {
-    const gl = this.gl, size = INNER * d.k;
-    this.shadow ||= { 1: [], 2: [] };
-    const set = this.shadow[d.k], t = set.length < (d.k === 1 ? 2 : 1) ? {
+    const gl = this.gl, size = INNER * d.k, all = this.shadow ||= {}, set = all[d.k] ||= [];
+    const t = set.length < (d.k > 1 ? 1 : 3) ? {
       size, k: d.k, tops: this._texture(gl.RGBA8, size, size), light: this._texture(gl.RGBA8, size, size, 0, 0, null, gl.LINEAR),
     } : set.shift();
     set.push(t);
@@ -873,9 +1017,11 @@ class Scene {
       gl.bindTexture(gl.TEXTURE_2D, t[n]);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(d[n]));
     }
-    t.version = d.id;
+    t.version = d.version;
     this.baked = t;
-    this._free[d.k].push([d.tops, d.light]);
+    this.lit = d.sun;                       // sun, ray and light of the picture belong to these shadows
+    this._ray = null;
+    this._free.get(d.k).push([d.tops, d.light]);
     if (this._result === d) this._result = null;
   }
 
@@ -883,6 +1029,8 @@ class Scene {
     if (this._dead || this._failed) return;
     this._failed = message;
     cancelAnimationFrame(this._raf);
+    clearTimeout(this._look); clearTimeout(this._dog);
+    this._first?.(message);               // openScene waits for the first shadows
     for (const f of this._errors) f(message);
   }
 
@@ -896,37 +1044,40 @@ class Scene {
   /** Pass 0 = the picture in motion. The passes after it refine the picture; they wait until there is no input
    *  for a moment and no finger on the screen, and each one waits until the GPU has finished the one before. */
   _schedule() {
-    if (this._raf || this._dead || this._failed) return;
+    if (this._raf || this._dead || this._failed || this._paused || this._away) return;
     clearTimeout(this._rest);
     this._raf = requestAnimationFrame((time) => {
       this._raf = 0;
       if (this._dead || this._failed || !this.W) return;
       const now = performance.now(), dt = this._last ? time - this._last : 0;
       this._last = time;
-      this._finished(now);
+      this._finished();
       if (this._failed) return;
       if (!this.stats.frames && this._asked) { this._schedule(); return; }                        // the first picture has the right sun
       this._advance(now, dt);
-      if (this._fences.length > (this._pass ? 0 : 1)) { this._schedule(); return; }              // the GPU is busy
+      if (this._fences.length > (this._pass ? 0 : 1)) { if (!this._pass) this._busy = true; this._schedule(); return; }     // the GPU is busy
       const held = this._down.size && now - this._held < 3000;
       if (this._pass && (held || now - this._input < CALM)) { this._drawn = 0; this._schedule(); return; }
-      if (this._pass && (this.baked.k === 1 || this.baked.version !== this._version) && !this._result) {
+      const have = this._result || this.baked;
+      if (this._pass && this._pass <= this._passes() && (have.version !== this._version || have.k < LEVELS[this.level].sun[1])) {
         this._drawn = this._last = 0;
-        if (!this._asked) this._ask(2);
+        this._ask(true);
         return;                                            // the answer goes on
       }
       if (!this._pass) {
         if (!this._motion) this._begin();
-        if (this._drawn) this._time(time - this._drawn);   // the picture before was one in motion too
+        if (this._drawn) { const ms = time - this._drawn; this._time(this._real(ms), this._bound(ms)); }   // the picture before was one in motion too
         if (this._failed) return;
       }
       this._drawn = this._pass ? 0 : time;
+      if (this._pass) this.radius = Math.max(this.radius, this.o.radius * 0.9);
       this._motion = !this._pass;
+      this._busy = false;
       this._draw(now);
       if (this._failed) return;
       this._fence(now);
       this._pass++;
-      if (this._flight || this._pass <= Math.min(this.passes, this.level === LEVELS.length - 1 ? 6 : 99)) this._schedule();
+      if (this._flight || this._pass <= this._passes()) this._schedule();
       else {
         this.stats.still = true;
         this._last = 0;
@@ -935,32 +1086,77 @@ class Scene {
     });
   }
 
+  _passes() { return Math.min(this.passes, this._most, this.level === LEVELS.length - 1 ? 6 : 99); }
+
   _fence(now) {
     const gl = this.gl, sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     gl.flush();
     if (sync) this._fences.push({ sync, now, pass: this._pass });
+    this._hung = this._done = 0;
+    this._looked = performance.now();     // time inside of the GL calls counts as time of the GPU
+    this._watch();
+  }
+
+  /** Looks at the fences also between the frames: a GPU that is busy can hold back the frames of the page, but not
+   *  its timers. When the timers stop too, the page hangs, and the GPU has no part in it. */
+  _watch() {
+    clearTimeout(this._look);
+    if (this._fences.length) this._look = setTimeout(() => { if (this._dead || this._failed) return; this._finished(); this._watch(); }, 12);
   }
 
   /** Which pictures has the GPU finished? Never waits. */
-  _finished(now) {
-    const gl = this.gl;
+  _finished() {
+    const gl = this.gl, now = performance.now(), gap = now - (this._looked || now);
+    if (!this._fences.length) return;
+    this._looked = now;
+    // A page that hangs with nearly every picture does so because of the GPU: only three times in a row are excused.
+    if (gap > LATE && !document.hidden) this._hangs++;
+    if (gap > 60 && this._hangs < 4) { this._hung += gap; for (const f of this._fences) f.now += gap; }
     while (this._fences.length) {
       const f = this._fences[0], state = gl.clientWaitSync(f.sync, 0, 0);
-      if (state === gl.WAIT_FAILED) { this._fences.length = 0; return; }
-      if (state === gl.TIMEOUT_EXPIRED) { f.seen = now; if (now - f.now > 8000) this._fail('too slow'); return; }
+      if (state === gl.WAIT_FAILED) { this._forget(); return; }
+      if (state === gl.TIMEOUT_EXPIRED) { f.seen = now; if (now - f.now > 8000 && !document.hidden) this._fail('too slow'); return; }
       gl.deleteSync(f.sync);
       this._fences.shift();
-      // Counted up to the last look at which it was not ready: a page that hangs is no slow GPU.
-      const ms = (f.seen || f.now) - f.now;
-      this.stats.gpu = Math.round(ms);
-      if (f.pass && ms > STUCK[0]) this.passes = 1;          // at rest only one picture
-      if (f.pass) this._stall(ms);
+      this._done = now;
+      const ms = this.stats.gpu = Math.max(0, Math.round((f.seen || f.now) - f.now));
+      if (f.pass) this._refined(ms);
+      else { this._gpu.push(ms); if (this._gpu.length > 12) this._gpu.shift(); }
     }
   }
 
-  /** Counts pictures that take far too long. The first ones have a limit of their own: pipelines are compiled there. */
+  /** Is the GPU the reason for this time between two pictures? If the page, the worker of the shadows or the rhythm of
+   *  the display is, a lower level does not help. */
+  _bound(ms) {
+    const f = this._fences[0];
+    return this._busy || Math.max(this._gpu.at(-1) || 0, f ? (f.seen || f.now) - f.now : 0) > ms * 0.6;
+  }
+
+  /** The part of a long time between two frames in which the GPU was busy. */
+  _real(dt) {
+    if (dt <= LATE) return dt;
+    return Math.max(0, (this._done ? Math.min(dt, this._done - (this._last - dt)) : dt) - this._hung);
+  }
+
+  /** Refining far too slow, twice in a row: one pass only; if this one stalls, none. The first pass of all does not count. */
+  _refined(ms) {
+    if (!this._refinedOnce) { this._refinedOnce = true; return; }
+    this._lazy = ms > 250 ? (this._lazy || 0) + 1 : 0;
+    if (this._lazy < 2) return;
+    this._most = this._most > 1 ? 1 : ms > STUCK ? 0 : 1;
+    this._lazy = 0;
+  }
+
+  /** A picture in motion that takes far too long: two of them within a short time end the scene. The first ones have a limit of their own. */
   _stall(ms) {
-    if (ms <= (this.stats.frames < 4 ? 4000 : STUCK[2]) || document.hidden) return;
+    const now = performance.now();
+    if (ms <= (this.stats.frames < 4 ? 4000 : STUCK) || document.hidden) {
+      if (ms < LATE && ++this._good > 60) this._stuck = this._hangs = 0;
+      return;
+    }
+    if (now - (this._stuckAt || 0) > 10000 + ms) this._stuck = 0;
+    this._stuckAt = now;
+    this._good = 0;
     if (++this._stuck > 1) this._fail('too slow');
   }
 
@@ -978,17 +1174,16 @@ class Scene {
       this._pass = 0;
       if (t === 1) this._flight = null;
     }
-    if (this.radius !== goal) {
-      const step = Math.min(dt, 60) * 0.06;
-      this.radius = this.radius > goal ? Math.max(goal, this.radius - step) : Math.min(goal, this.radius + step);
-      this._pass = 0;
-    }
+    // A smaller radius only counts in motion.
+    const step = Math.min(dt, 60) * 0.06;
+    if (this.radius < goal) { this.radius = Math.min(goal, this.radius + step); this._pass = 0; }
+    else if (!this._pass) this.radius = Math.max(goal, this.radius - step);
   }
 
   /** A motion begins. After two seconds of smooth frames that keep the rhythm of the display, try one level more. */
   _begin() {
     this._skip = Math.max(this._skip, 2);
-    this._slow = 0;
+    this._slow = [];
     if (this.lock || this.level <= this._best || this._calm < 2000 || this._times.length < 20 || middle(this._times) > this._tick * 1.25) return;
     this._step(this.level - 1);
     this._tried = true;
@@ -1000,15 +1195,15 @@ class Scene {
   }
 
   /** The time from frame to frame decides, never a question to the GPU: that would stop it. */
-  _time(dt) {
+  _time(dt, gpu = true) {
     this._stall(dt);
     if (this._failed) return;
     if (this._skip > 0) { this._skip--; return; }
-    if (dt > STUCK[1] && !this.lock) {
-      // Far too slow: to the last level at once; if it is the same there, end.
+    if (dt > LATE && !this.lock) {
+      // Far too slow, twice in a row: to the last level at once; if it is the same there, end.
       this._late++;
       if (this.level < LEVELS.length - 1) {
-        if (dt > 1000 || this._late > 1) { this._late = 0; this._step(LEVELS.length - 1, dt); }
+        if (this._late > 1) { this._late = 0; this._step(LEVELS.length - 1, dt); }
       } else if (this._late > 2) this._fail('too slow');
       return;
     }
@@ -1017,24 +1212,28 @@ class Scene {
     list.push(dt);
     if (list.length > 40) list.shift();
     if (list.length >= 8) this._tick = Math.min(this._tick, middle(list.slice(-8)));
-    this._slow = clamp(this._slow + (dt > SLOW ? 1 : -1), 0, 4);
-    this._calm = dt > SLOW ? 0 : this._calm + dt;
+    // Late because of the GPU: 1, much too late 2; the last 15 pictures of this motion count.
+    this._slow.push(dt > SLOW && gpu ? (dt > 60 ? 2 : 1) : 0);
+    if (this._slow.length > 15) this._slow.shift();
+    this._calm = this._slow.at(-1) ? 0 : this._calm + dt;
     if (this.lock) return;
     if (this._cap) {
       // The browser, not the picture, sets the pace (a phone that saves power): only react when it gets worse.
       if (list.length >= 8 && middle(list.slice(-8)) > this._cap * 1.3) this._cap = 0;
       else return;
     }
-    if (this._slow < 4) { if (list.length > 20) this._trial = null; return; }
+    if (this.level === last && list.length >= 12 && middle(list.slice(-12)) > CRAWL && gpu) { this._fail('too slow'); return; }
+    if (this._slow.reduce((x, y) => x + y, 0) < 8) { if (list.length > 20) this._trial = null; return; }
     if (this.level < last) {
-      this._trial ||= { level: this.level, ms: middle(list.slice(-4)) };
+      this._trial ||= { level: this.level, ms: middle(list.slice(-8)) };
       if (this._tried) this._best = this.level + 1;         // one level more was too much
       this._tried = false;
       this._step(this.level + 1);
     } else if (this._trial && list.length >= 12) {
       const { level, ms } = this._trial, m = middle(list);
       this._trial = null;
-      if (m > ms * 0.9) { this._step(level); this._cap = m; }   // the fastest level brought nothing
+      // The fastest level brought nothing: so the best one can stay.
+      if (m > ms * 0.9 && m < CAP) { this._step(level); this._cap = m; }
     }
   }
 
@@ -1054,22 +1253,28 @@ class Scene {
     const cam = this._matrix(this.view, jitter);
     this._scene(cam, k);
 
-    if (k) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sum.fbo);
-      if (k === 1) gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0]);
-      else {
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.CONSTANT_ALPHA, gl.ONE_MINUS_CONSTANT_ALPHA);
-        gl.blendColor(0, 0, 0, 1 / k);
-      }
-      this._copy(this.frame.tex, 0, w, h);
-      gl.disable(gl.BLEND);
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (k) this._add(k);
+    this._show(k);
+    if (!k) this._placeLabels(cam);
+  }
+
+  /** One more picture for the mean. Always with blending, so that it is one state for the GPU. */
+  _add(k) {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sum.fbo);
+    if (k === 1) { gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0]); gl.clear(gl.COLOR_BUFFER_BIT); }
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.CONSTANT_ALPHA, gl.ONE_MINUS_CONSTANT_ALPHA);
+    gl.blendColor(0, 0, 0, 1 / k);
+    this._copy(this.frame.tex, 0, this.fw, this.fh);
+    gl.disable(gl.BLEND);
+  }
+
+  _show(k) {
+    this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
     // The first sharpened picture comes with the third pass: before, the plain frame with soft edges is better.
     if (k > 2) this._copy(this.sum.tex, 0, this.W, this.H);
     else this._copy(this.frame.tex, k || !LEVELS[this.level].fast ? 1 : 0, this.W, this.H);
-    if (!k) this._placeLabels(cam);
   }
 
   /** The used part of a buffer to w x h pixels. */
@@ -1083,7 +1288,7 @@ class Scene {
 
   /** Light and air by the height of the sun. */
   _light() {
-    const { el, state } = this.sun, night = 1 - smooth(-5, 3, el), low = (1 - smooth(4, 22, el)) * (1 - night);
+    const { el, state } = this.lit, night = 1 - smooth(-5, 3, el), low = (1 - smooth(4, 22, el)) * (1 - night);
     const pick = (day, gold, dark) => mix3(mix3(rgb(day), rgb(gold), low), rgb(dark), night);
     return {
       top: pick('#a9c8ec', '#8fa6d4', '#101b45'), horizon: pick('#eef1ee', '#fbd9ac', '#35427c'), haze: pick('#efe9dc', '#f3dcc0', '#2b3768'),
@@ -1091,9 +1296,10 @@ class Scene {
     };
   }
 
-  _scene(cam, k) {
-    const hidden = this._hidden(cam.eye), late = this._ready(this.late.house) && this._ready(this.late.tree), open = hidden > 0.002 && late, q = LEVELS[this.level];
-    const gl = this.gl, L = this._light(), m = this.model, { az, el, state } = this.sun, sun = dirOf(az, Math.max(el, 1));
+  /** only: one program alone, to warm it up. */
+  _scene(cam, k, only) {
+    const hidden = only ? 0 : this._hidden(cam.eye), open = hidden > 0.002, q = LEVELS[this.level], want = (name) => !only || only === name;
+    const gl = this.gl, L = this._light(), m = this.model, { az, el, state } = this.lit, sun = dirOf(az, Math.max(el, 1));
     // A GPU that works in tiles would load the old picture; clearing tells it not to.
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.frame.fbo);
     gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT0, gl.DEPTH_ATTACHMENT]);
@@ -1129,29 +1335,32 @@ class Scene {
         gl.drawElements(gl.TRIANGLES, Math.min(count, end - start), gl.UNSIGNED_SHORT, start * 2);
       }
     };
-    surface(open ? this.late.house : this.prog.house);
-    mesh(this.houses);
-    surface(open || (this.o.bare && late) ? this.late.tree : this.prog.tree);
-    for (const t of this.trees) {
-      let n = t.away.length;
-      while (n && t.away[n - 1] > this.radius + 5) n--;
-      if (!n) continue;
-      const d = this.domes[Math.min(3, t.kind + (k ? 0 : q.trees))];
-      gl.bindVertexArray(t.vao);
-      gl.drawElementsInstanced(gl.TRIANGLES, d.count, gl.UNSIGNED_SHORT, d.start, n);
+    const house = only || (open ? 'house-cut' : 'house'), tree = only || (open || this.o.bare ? 'tree-cut' : 'tree');
+    if (/^house/.test(house)) { surface(this.prog[house]); mesh(this.houses); }
+    if (/^tree/.test(tree)) {
+      surface(this.prog[tree]);
+      for (const t of this.trees) {
+        let n = t.away.length;
+        while (n && t.away[n - 1] > this.radius + 5) n--;
+        if (!n) continue;
+        const d = this.domes[Math.min(3, t.kind + (k ? 0 : q.trees))];
+        gl.bindVertexArray(t.vao);
+        gl.drawElementsInstanced(gl.TRIANGLES, d.count, gl.UNSIGNED_SHORT, d.start, n);
+      }
     }
-    surface(this.prog.ground);
-    mesh(this.floor);
+    if (want('ground')) { surface(this.prog.ground); mesh(this.floor); }
     gl.disable(gl.CULL_FACE);
 
     // The sky behind everything.
     gl.depthMask(false);
-    u = this._use(this.prog.sky);
-    const f = Math.tan(this._fov() / 2 * RAD), a = this.w / this.h;
-    gl.uniform3f(u.u_x, ...cam.x.map((v) => v * f * a)); gl.uniform3f(u.u_y, ...cam.y.map((v) => v * f)); gl.uniform3f(u.u_z, ...cam.z);
-    gl.uniform3f(u.u_top, ...L.top); gl.uniform3f(u.u_horizon, ...L.horizon); gl.uniform3f(u.u_haze, ...L.haze);
-    gl.bindVertexArray(this.empty);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (want('sky')) {
+      u = this._use(this.prog.sky);
+      const f = Math.tan(this._fov() / 2 * RAD), a = this.w / this.h;
+      gl.uniform3f(u.u_x, ...cam.x.map((v) => v * f * a)); gl.uniform3f(u.u_y, ...cam.y.map((v) => v * f)); gl.uniform3f(u.u_z, ...cam.z);
+      gl.uniform3f(u.u_top, ...L.top); gl.uniform3f(u.u_horizon, ...L.horizon); gl.uniform3f(u.u_haze, ...L.haze);
+      gl.bindVertexArray(this.empty);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
 
     // Lines and marks lie over the scene; what is behind a house shines through a little.
     gl.enable(gl.BLEND);
@@ -1168,11 +1377,10 @@ class Scene {
       gl.uniform3f(u.u_eye, ...cam.eye);
       gl.uniform1f(u.u_alpha, 1);
     };
-    if (this.edges.count && (k || q.edges)) {
+    if (this.edges.count && !only && (k || q.edges) || only === 'wire') {
       if (k) {
         line(0.35, this.radius);
         gl.bindVertexArray(this.edges.vao);
-        gl.vertexAttrib4f(2, 0.2, 0.2, 0.3, 0.34); gl.vertexAttrib1f(3, 1);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.edges.count);
       } else {
         u = this._use(this.prog.wire);
@@ -1181,18 +1389,19 @@ class Scene {
         gl.uniform1f(u.u_open, hidden);
         gl.uniform4f(u.u_cut, this.center[0], this.center[1], this.center[2], this.radius);
         gl.uniform3f(u.u_eye, ...cam.eye);
-        gl.bindVertexArray(this.edges.wire);
-        gl.drawArrays(gl.LINES, 0, this.edges.count * 2);
+        gl.bindVertexArray(this.wires.vao);
+        gl.drawArrays(gl.LINES, 0, this.wires.count);
       }
     }
     for (const [test, alpha] of [[gl.GREATER, 0.42], [gl.LEQUAL, 1]]) {
       gl.depthFunc(test);
-      if (lines.count) {
+      if (lines.count && want('line')) {
         line(0, 0);
         gl.uniform1f(u.u_alpha, alpha);
         gl.bindVertexArray(lines.vao);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, lines.count);
       }
+      if (!want('dot')) continue;
       u = this._use(this.prog.dot);
       gl.uniformMatrix4fv(u.u_mvp, false, cam.mvp);
       gl.uniform2f(u.u_screen, this.fw, this.fh);
@@ -1208,8 +1417,8 @@ class Scene {
   _placeLabels(cam) {
     if (!this._marks) return;
     const taken = [];
-    const v = project(cam.mvp, this._onArc(this.sun.az, this.sun.el));
-    if (this.sun.el > 0) taken.push([(v[0] + 1) / 2 * this.w, (1 - v[1]) / 2 * this.h]);
+    const v = project(cam.mvp, this._onArc(this.lit.az, this.lit.el));
+    if (this.lit.el > 0) taken.push([(v[0] + 1) / 2 * this.w, (1 - v[1]) / 2 * this.h]);
     const mid = project(cam.mvp, [this.center[0], this.center[1], this.center[2] + this.arcRadius * 0.3]);
     for (const m of this._marks) {
       const q = project(cam.mvp, m.at);
@@ -1335,13 +1544,18 @@ vec4 baked(vec2 p, float blur) {
 }
 
 // Houses between the eye and the terrace fade; the model ends in haze.
+// Distance of a point from the line between eye and terrace (0..1 at the rim of the opening), and place along it.
+vec2 around(vec3 p) {
+  vec3 ab = u_center + vec3(0.0, 0.0, 1.0) - u_eye;
+  float t = dot(p - u_eye, ab) / dot(ab, ab);
+  return vec2(smoothstep(8.0, 15.0, length(p - u_eye - ab * t)), t);
+}
 void cut(vec3 p, float low) {
 #ifdef CUT
-  vec3 ab = u_center + vec3(0.0, 0.0, 1.0) - u_eye;
-  float t = dot(p - u_eye, ab) / dot(ab, ab), r = length(p - u_eye - ab * t), len = length(ab);
-  float keep = max(smoothstep(8.0, 15.0, r), smoothstep(1.0 - 7.0 / len, 1.0 - 3.0 / len, t));
-  keep = max(keep, 1.0 - smoothstep(1.5, 4.0, p.z - low));
-  keep = mix(1.0, keep, u_open);
+  float len = distance(u_center + vec3(0.0, 0.0, 1.0), u_eye);
+  vec2 a = around(p);
+  float keep = max(a.x, smoothstep(1.0 - 7.0 / len, 1.0 - 3.0 / len, a.y));
+  keep = mix(1.0, max(keep, 1.0 - smoothstep(1.5, 4.0, p.z - low)), u_open);
   if (noise() > max(keep, 0.1)) discard;
 #endif
 }
@@ -1377,7 +1591,13 @@ void main() {
   vec3 color = mix(vec3(0.945, 0.905, 0.825), vec3(0.76, 0.81, 0.60), smoothstep(0.28, 0.65, air.g));
   float ao = mix(0.62, 1.0, smoothstep(0.1, 0.75, air.r)), s = min(light.x, 1.0 - 0.72 * (1.0 - light.y)) * u_strength;
   vec3 shade = color * u_shadeColor * mix(0.86, 1.06, ao) * mix(0.84, 1.0, ao);
-  o = vec4(finish(mix(shade, color * u_sunColor * mix(0.86, 1.0, ao), s), p), 1.0);
+  color = mix(shade, color * u_sunColor * mix(0.86, 1.0, ao), s);
+  if (u_open > 0.0) {
+    // The floor of a house that is open: neither in the sun nor in the shade.
+    uint w = texelFetch(u_height, ivec2(cells(p.xy) + shift(1.2)) + ${(N - INNER) / 2}, 0).r;
+    if (w < 32768u && float(w) * 0.1 - u_base > p.z + 2.5) color = mix(color, vec3(0.895, 0.88, 0.85), (1.0 - around(p).x) * u_open);
+  }
+  o = vec4(finish(color, p), 1.0);
 }`;
 
 const HOUSE_FS = `

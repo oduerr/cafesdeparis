@@ -55,7 +55,7 @@ async () => {
   const N = 768, n = 400, M = 184, s = 0.786, raw = new Uint16Array(N * N).fill(500), cx = 384, cy = 384;
   for (let y = -2; y <= 2; y++) for (let x = -2; x <= 2; x++) raw[(cy + y) * N + cx + x] = 800;
   const w = new Worker('/docs/js/scene3d-sun.js'), m = { s }, t = { w: 800, h: 800 }, out = [];
-  w.postMessage({ raw, ground: new Float32Array(n * n).fill(50), N, n, base: 50, s });
+  w.postMessage({ raw, ground: new Float32Array(n * n).fill(50), roof: new Uint16Array(n * n), N, n, base: 50, s });
   for (const [az, el] of [[90, 30], [135, 25], [180, 40], [211, 37], [270, 20], [301, 15], [60, 50]]) {
     const b = new Uint8Array(await new Promise((ok) => { w.onmessage = (e) => ok(e.data.tops); w.postMessage({ id: 1, k: 2, az, el }); }));
     const sx = Math.sin(az * Math.PI / 180), sy = Math.cos(az * Math.PI / 180);
