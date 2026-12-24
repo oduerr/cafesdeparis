@@ -10,6 +10,7 @@ import http.server
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -635,11 +636,50 @@ def view3d_errors(b):
     ok("3D: map and errors after that", not m.errs and m.evaluate("!__app.map.getCanvas().getContext('webgl2').isContextLost()"), m.errs)
 
 
+# pretends that the page is hidden for some ms
+HIDE = """(ms)=>new Promise(done=>{const set=(v)=>{Object.defineProperty(document,'hidden',{configurable:true,get:()=>v});document.dispatchEvent(new Event('visibilitychange'))};set(true);setTimeout(()=>{set(false);done()},ms)})"""
+# after window.__stall = true no fence is ever reached, as with a graphics chip that hangs
+STALL = "{const f=WebGL2RenderingContext.prototype.clientWaitSync;WebGL2RenderingContext.prototype.clientWaitSync=function(...a){return window.__stall?this.TIMEOUT_EXPIRED:f.apply(this,a)}}"
+
+
+def perf_gpu(b):
+    """?perf=gpu: times of the single passes, and a result also when the chip hangs, the context is lost or the page reloads."""
+    def run(during=None):
+        cx = b.new_context(viewport={"width": 443, "height": 840}, device_scale_factor=2.4375, has_touch=True, locale="de-DE")
+        p = cx.new_page(); p.errs = []; p.sent = []
+        p.on("pageerror", lambda e: p.errs.append(str(e)))
+        p.on("request", lambda r: p.sent.append(r.url) if r.method != "GET" else None)
+        sunny(p); p.add_init_script(STALL)
+        p.goto(BASE + "?perf=gpu#d=2026-12-24&t=13:00"); p.wait_for_selector("#perf [data-a=go]", timeout=20000); p.wait_for_timeout(500)
+        t = time.time(); p.click("#perf [data-a=go]")
+        if during:
+            p.wait_for_function("/Drehen .einzeln.:/.test(document.querySelector('#perf pre')?.textContent)", timeout=60000)
+            during(p)
+        p.wait_for_function("window.__perf || document.querySelector('#perf.done')", timeout=90000); p.secs = time.time() - t
+        p.wait_for_timeout(300); p.text = p.inner_text("#perf pre")
+        return p
+    p = run(); print(p.text)
+    ok("perf_gpu: times for the passes, first time apart", all(re.search(rf"^{k}.* +\d+ +\d+ +\S+ +\d+\.\d", p.text, re.M) for k in ("Häuser", "Bäume", "Himmel", "Kopie > Schirm")) and "!!" not in p.text)
+    ok("perf_gpu: with and without fences", all(re.search(rf"{k}: [1-9]\d* Bilder", p.text) for k in (r"Drehen \(ganz\)", r"Uhrzeit \(ganz\)", r"Drehen \(frei\)", r"Uhrzeit \(frei\)")))
+    ok("perf_gpu: everything is put back", p.is_hidden("#view3d") and "t=13:00" in p.url and p.evaluate("sessionStorage.getItem('perf-gpu')") is None, p.url)
+    ok("perf_gpu: in time, not wider than the phone", p.secs < 60 and p.evaluate("document.querySelector('#perf').scrollWidth <= innerWidth"), p.secs)
+    ok("perf_gpu: nothing is sent, no errors", not p.sent and not p.errs, (p.sent, p.errs))
+    p.screenshot(path=OUT / "perf-gpu.png")
+    p = run(lambda p: p.evaluate("window.__stall = true"))
+    ok("perf_gpu: a chip that hangs is named, partial result", "nicht fertig" in p.text and "Drehen (einzeln)" in p.text and p.secs < 75, (round(p.secs), p.text[-700:]))
+    p = run(lambda p: p.evaluate("__app.view.scene.gl.getExtension('WEBGL_lose_context').loseContext()"))
+    ok("perf_gpu: lost context, partial result", "erloren" in p.text and "Drehen (einzeln)" in p.text and not p.errs, (p.text[-700:], p.errs))
+    p = run(lambda p: p.evaluate(HIDE, 1500))
+    ok("perf_gpu: hidden time is taken out", "1-mal verdeckt" in p.text and not re.search(r"1[45]\d\d\.\d", p.text) and "!!" not in p.text, p.text[-500:])
+    p = run(lambda p: p.reload())
+    ok("perf_gpu: result of a run that broke off", "abgestürzt oder neu geladen" in p.text and "Drehen (einzeln)" in p.text, p.text[-200:])
+
+
 def perf(b):
     """The measuring display: only with ?perf=1, runs by itself, gives a text."""
     n = page(b, hash_="#d=2026-06-15&t=17:00", prep=sunny)
     n.click("#list .row >> nth=0"); n.wait_for_timeout(500); n.click("#open3d"); n.wait_for_selector("#v3mode"); n.wait_for_timeout(800)
-    ok("perf: a normal user never loads it", not n.evaluate("performance.getEntriesByType('resource').some(r=>r.name.includes('perf.js'))") and not n.locator("#perf").count() and "[native code]" in n.evaluate("requestAnimationFrame.toString()"))
+    ok("perf: a normal user never loads it", not n.evaluate("performance.getEntriesByType('resource').some(r=>r.name.includes('/perf'))") and not n.locator("#perf").count() and "[native code]" in n.evaluate("requestAnimationFrame.toString()"))
     cx = b.new_context(viewport={"width": 412, "height": 923}, device_scale_factor=3, has_touch=True, locale="de-DE")
     p = cx.new_page(); p.errs = []; out = []
     p.on("pageerror", lambda e: p.errs.append(str(e)))
@@ -648,10 +688,13 @@ def perf(b):
     p.goto(BASE + "?perf=1#d=2026-12-24&t=13:00"); p.wait_for_selector("#perf [data-a=go]", timeout=20000); p.wait_for_timeout(800)
     p.screenshot(path=OUT / "perf-start.png")
     p.click("#perf [data-a=go]"); p.wait_for_timeout(4000); p.screenshot(path=OUT / "perf-run.png")
+    p.evaluate(HIDE, 1500)
     p.wait_for_function("window.__perf", timeout=100000); p.wait_for_timeout(500); p.screenshot(path=OUT / "perf-done.png")
     r = p.evaluate("window.__perf"); print(r["text"])
     names = [[x["name"] for x in q["rows"]] for q in r["parts"]]
     ok("perf: two runs with all steps", len(names) == 2 and all(len([x for x in q if x != "3D: Anflug"]) == 5 for q in names), names)
+    ok("perf: hidden time is taken out, frames are counted", "1-mal verdeckt" in r["text"] and max(x["max"] for x in r["parts"][0]["rows"] if x["name"].startswith("Karte")) < 1400 and re.search(r"Schritt +n +fps", r["text"]) is not None)
+    ok("perf: the GPU test is not loaded", not p.evaluate("performance.getEntriesByType('resource').some(r=>r.name.includes('perf-gpu'))"))
     ok("perf: every step has numbers", all(x["n"] > 5 and x["fps"] and x["med"] for q in r["parts"] for x in q["rows"]))
     ok("perf: the time of a frame has an owner", all(any(k == "App" for k, _ in x["share"]) for q in r["parts"] for x in q["rows"] if "Uhrzeit" in x["name"]), r["parts"][0]["rows"][0]["share"])
     ok("perf: everything is put back", p.evaluate("devicePixelRatio") == 3 and "t=13:00" in p.url and p.is_hidden("#view3d"), p.url)
@@ -767,12 +810,12 @@ def speed(b):
     print("day table:", p.evaluate("(()=>{const t=performance.now();__app.M.day('2027-05-05');return performance.now()-t})()"), "ms; data ready, map ready:", p.evaluate("['data-ready','map-ready'].map(n=>Math.round(performance.getEntriesByName(n)[0].startTime))"), "ms")
 
 
-GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, polish, view3d, view3d_errors, light, perf, speed)
+GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, polish, view3d, view3d_errors, light, perf, perf_gpu, speed)
 todo = ARGS[1:]
 if not todo:
     run = lambda g: subprocess.Popen([sys.executable, __file__, str(OUT / g), "--browser", BROWSER, *(["--stub"] if STUB else []), g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     bad = 0
-    for names in ([f.__name__ for f in GROUPS if f not in (speed, perf)], ["perf"], ["speed"] if BROWSER == "chrome" else []):
+    for names in ([f.__name__ for f in GROUPS if f not in (speed, perf, perf_gpu)], ["perf"], ["perf_gpu"], ["speed"] if BROWSER == "chrome" else []):
         for g, pr in [(g, run(g)) for g in names]:
             text = pr.communicate()[0]
             bad += pr.returncode != 0
