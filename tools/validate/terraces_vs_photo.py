@@ -9,7 +9,8 @@ sys.path.insert(0, str(ROOT))
 from pipeline.horizon import to_open_ground
 S = OUT / os.environ.get("SNAP", "snap")
 vp = json.loads((S / "venues_points.json").read_text()); P = np.array([v["points"] for v in vp], float)
-H = np.fromfile(S / "horizon.bin", "u1").reshape(len(vp), 5, 2, 133); cls = np.load(S / "cls.npy", mmap_mode="r"); G = json.loads((S / "grid.json").read_text())
+H = np.fromfile(S / "horizon.bin", "u1").reshape(len(vp), 5, 2, 133); cls = np.load(S / "cls.npy"); G = json.loads((S / "grid.json").read_text())
+if (S / "awnings.npy").exists(): cls[tuple(np.load(S / "awnings.npy").T)] = 0
 FA = [v.get("facing") for v in json.loads((S / "venues.json").read_text())["venues"]]
 for tag in ("hr", "2021", "2018", "2014"):
     acc = json.loads((OUT / f"accuracy_{tag}.json").read_text()); tot = np.zeros((3, 2), int); frac = []; rows = []

@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Model, classify, treesHaveLeaves, SUN, SHADE, TREE, PARTIAL, SET, STEP } from '../../docs/js/model.js';
+import { readFileSync } from 'node:fs';
+import { Model, classify, idHash, treesHaveLeaves, SUN, SHADE, TREE, PARTIAL, SET, STEP } from '../../docs/js/model.js';
 import { fromParis, toParis, parisOffset, hhmm, addDays, isDay, parseHhmm } from '../../docs/js/time.js';
 import { Weather, sky } from '../../docs/js/weather.js';
 
-const meta = { az0: 48, azStep: 2, nAz: 133, nPoints: 5, quant: 0.25, layers: ['solid', 'all'], n: 4 };
+const meta = { az0: 48, azStep: 2, nAz: 133, nPoints: 5, quant: 0.25, layers: ['solid', 'all'], n: 4, ids: idHash(['a', 'b', 'c', 'd']) };
 // place 0: open sky; 1: blocked west of 180°; 2: always blocked (255); 3: trees everywhere
 const H = new Uint8Array(4 * 5 * 2 * 133);
 for (let p = 0; p < 5; p++) for (let l = 0; l < 2; l++) for (let a = 0; a < 133; a++) {
@@ -13,7 +14,19 @@ for (let p = 0; p < 5; p++) for (let l = 0; l < 2; l++) for (let a = 0; a < 133;
   H[at(2)] = 255;
   H[at(3)] = l === 1 ? 255 : 0;
 }
-const m = new Model([{}, {}, {}, {}], meta, H);
+const places = ['a', 'b', 'c', 'd'].map((id) => ({ id }));
+const m = new Model(places, meta, H);
+
+test('places and horizon must be from the same build', () => {
+  assert.equal(idHash([]), '811c9dc5');
+  assert.equal(idHash(['foobar']), 'bf9cf968'); // published FNV-1a test vector
+  assert.equal(idHash(['rb7864eea', 'c0a1']), '3a0c263c'); // same value in tests/test_horizon.py
+  assert.throws(() => new Model([places[1], places[0], places[2], places[3]], meta, H), /different builds/);
+  assert.throws(() => new Model(places, { ...meta, ids: undefined }, H), /different builds/);
+  const data = (f) => readFileSync(new URL(`../../docs/data/${f}`, import.meta.url));
+  const venues = JSON.parse(data('venues.json')).venues;
+  assert.equal(new Model(venues, JSON.parse(data('horizon.json')), new Uint8Array(data('horizon.bin'))).n, venues.length);
+});
 
 test('Paris clock: offsets, both time changes, round trip', () => {
   assert.equal(parisOffset(Date.parse('2026-12-24T12:00Z')), 60);

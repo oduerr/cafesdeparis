@@ -12,6 +12,7 @@ import numpy as np
 from numba import njit, prange
 
 from . import config as C
+from . import awnings
 
 START = 1.0        # the ray starts here, metres: noise right at the seat does not count, the facade does
 STEP0 = 0.25       # first step, metres (half a cell)
@@ -130,7 +131,18 @@ def compute_horizons(points_xy, dsm, dtm, cls, grid, eye_height=C.EYE_HEIGHT, co
 
 
 def load_rasters():
-    return np.load(C.DSM), np.load(C.DTM), np.load(C.CLS), json.loads(C.GRID.read_text())
+    """(dsm, dtm, cls, grid), without the awnings over the terraces."""
+    dsm, dtm, cls = np.load(C.DSM), np.load(C.DTM), np.load(C.CLS)
+    awnings.apply(dsm, dtm, cls)
+    return dsm, dtm, cls, json.loads(C.GRID.read_text())
+
+
+def id_hash(ids):
+    """FNV-1a (32 bit) of the ordered venue ids. docs/js/model.js has the same function."""
+    h = 0x811C9DC5
+    for b in "\n".join(ids).encode():
+        h = (h ^ b) * 0x01000193 & 0xFFFFFFFF
+    return f"{h:08x}"
 
 
 def encode(angles):
@@ -145,26 +157,23 @@ def main():
         raise SystemExit(f"wrong shape of venues_points.json: {pts.shape}")
     dsm, dtm, cls, grid = load_rasters()
     t0 = time.time()
-    # Venues at the edge or outside of the raster cannot be computed: they stay "always blocked"
     lo = np.array([grid["x0"], grid["y1"] - grid["height"] * grid["res"]]) + 10
     hi = np.array([grid["x0"] + grid["width"] * grid["res"], grid["y1"]]) - 10
     ok = ((pts > lo) & (pts < hi)).all((1, 2))
     if not ok.all():
-        print("WARNING, outside the raster, written as always blocked:", [v["id"] for v, k in zip(venues, ok) if not k])
-    p, moved, state = to_open_ground(pts[ok].reshape(-1, 2), cls, grid)
+        raise SystemExit(f"outside the raster, nothing written: {[v['id'] for v, k in zip(venues, ok) if not k]}")
+    p, moved, state = to_open_ground(pts.reshape(-1, 2), cls, grid)
     solid, all_ = compute_horizons(p, dsm, dtm, cls, grid)
-    out = np.full((len(venues), C.N_POINTS, 2, C.N_AZ), 255, "u1")
-    out[ok] = encode(np.stack([solid, all_], 1)).reshape(-1, *out.shape[1:])
+    out = encode(np.stack([solid, all_], 1)).reshape(len(venues), C.N_POINTS, 2, C.N_AZ)
     C.DOCS_DATA.joinpath("horizon.bin").write_bytes(out.tobytes())
     C.DOCS_DATA.joinpath("horizon.json").write_text(json.dumps(dict(
         az0=C.AZ0, azStep=C.AZ_STEP, nAz=C.N_AZ, nPoints=C.N_POINTS, quant=C.ELEV_QUANT,
-        layers=["solid", "all"], n=len(venues))))
+        layers=["solid", "all"], n=len(venues), ids=id_hash(v["id"] for v in venues))))
     print(f"{len(venues)} venues, {len(p)} points, {time.time() - t0:.1f} s, {out.nbytes / 1e6:.1f} MB")
     print(f"points kept {np.mean(state == 0):.1%}, moved off a wall {np.mean(state == 1):.1%}, "
           f"moved out of a building {np.mean(state == 2):.1%} (median {np.median(moved[state == 2]) if (state == 2).any() else 0:.1f} m), "
           f"stuck inside {np.mean(state == 3):.1%}")
-    stuck = np.zeros(len(venues), int)
-    stuck[ok] = (state == 3).reshape(-1, C.N_POINTS).sum(1)
+    stuck = (state == 3).reshape(-1, C.N_POINTS).sum(1)
     print("venues with 3 or more stuck points:", [v["id"] for v, s in zip(venues, stuck) if s >= 3][:40])
 
 

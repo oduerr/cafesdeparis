@@ -24,7 +24,7 @@ The shadows on the map are computed in the browser from the same heights (`docs/
 ## Rebuild
 ```
 uv sync
-for m in fetch_heights fetch_buildings classify tiles fetch_venues venues horizon; do .venv/bin/python -m pipeline.$m; done
+for m in fetch_heights fetch_buildings classify fetch_venues venues awnings tiles horizon; do .venv/bin/python -m pipeline.$m; done
 .venv/bin/python -m pytest tests && node --test tests/js
 python3 -m http.server -d docs 8000
 ```

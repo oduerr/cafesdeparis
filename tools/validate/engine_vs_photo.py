@@ -17,7 +17,7 @@ def verdict(ang, az, el):
 
 if __name__ == "__main__":
     dsm, dtm, cls, grid = H.load_rasters()
-    fixed = dict(grid, x0=grid["x0"] - .25, y1=grid["y1"] + .25)
+    old = dict(grid, x0=grid["x0"] + .25, y1=grid["y1"] - .25)     # the grid before the correction
     for tag in ("hr", "2021"):
         acc = json.loads((OUT / f"accuracy_{tag}.json").read_text())
         for a, (x, y, role) in AREAS.items():
@@ -31,8 +31,8 @@ if __name__ == "__main__":
             lab = d["label"][r, c]
             xy = np.stack([x - SHIFT + (c + .5) * .5, y + SIZE + SHIFT - (r + .5) * .5], 1)
             line = [f"own ray march {ba(d['shade'][r, c], lab):.4f}"]
-            for name, kw, gr in (("engine", {}, grid), ("engine, grid moved 0.25 m NW", {}, fixed),
-                                 ("wrong convergence sign", dict(conv=.45), fixed), ("eye 1.2 m", dict(eye_height=1.2), fixed)):
+            for name, kw, gr in (("engine", {}, grid), ("engine, grid 0.25 m too far SE", {}, old),
+                                 ("wrong convergence sign", dict(conv=.45), grid), ("eye 1.2 m", dict(eye_height=1.2), grid)):
                 _, al = H.compute_horizons(xy, dsm, dtm, cls, gr, **{"eye_height": 0., "az": az + np.array([-2., 0, 2.]) - (az % 2), **kw})
                 C0 = az - (az % 2) - 2
                 q = H.encode(al).astype(float); f = (az - C0) / 2; b = int(f); f -= b

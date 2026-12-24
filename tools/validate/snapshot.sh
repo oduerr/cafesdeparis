@@ -8,4 +8,4 @@ a, q = json.load(open(v))["venues"], json.load(open(p))
 ok = [x["id"] for x in a] == [x["id"] for x in q] and json.load(open(h))["n"] == len(a) and os.path.getsize(b) == len(a) * 1330
 print("consistent" if ok else "not consistent", len(a)); sys.exit(not ok)
 P
-for f in docs/data/{venues.json,horizon.json,horizon.bin} data/build/{venues_points.json,grid.json,dsm.npy,dtm.npy,cls.npy}; do cp -c $f $S/ 2>/dev/null || cp $f $S/; done
+for f in docs/data/{venues.json,horizon.json,horizon.bin} data/build/{venues_points.json,grid.json,awnings.npy,dsm.npy,dtm.npy,cls.npy}; do cp -c $f $S/ 2>/dev/null || cp $f $S/; done

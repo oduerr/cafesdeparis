@@ -34,6 +34,8 @@ up = el > .5
 print(f"sun: largest difference JS - pvlib, sun up: azimuth {np.abs((A.az - az + 180) % 360 - 180)[up].max():.4f}, elevation {np.abs(A.el - el)[up].max():.4f} deg; up flag differs {int((A.up.values != up).sum())}")
 
 dsm, dtm, cls = (np.load(B / f"{k}.npy") for k in ("dsm", "dtm", "cls"))
+if (B / "awnings.npy").exists():                               # the engine ignores the awnings over the terraces
+    r, c = np.load(B / "awnings.npy").T; dsm[r, c] = dtm[r, c]; cls[r, c] = 0
 HMAX = float(dsm.max())
 nt = np.where(cls == 2, dtm, dsm)                              # without vegetation
 from pipeline.horizon import to_open_ground                    # only to know where the engine put its points

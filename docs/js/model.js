@@ -35,6 +35,13 @@ function pointState(H, solid, all, e, b, f, near) {
   return 0;
 }
 
+/** FNV-1a (32 bit) of the ordered place ids. pipeline/horizon.py has the same function; the ids are ASCII. */
+export function idHash(ids) {
+  let h = 0x811c9dc5;
+  for (const c of ids.join('\n')) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193);
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
 export class Model {
   constructor(venues, meta, horizon, areas = []) {
     this.venues = venues;
@@ -44,6 +51,7 @@ export class Model {
     this.n = venues.length;
     const need = this.n * meta.nPoints * meta.layers.length * meta.nAz;
     if (horizon.length !== need) throw new Error(`horizon.bin has ${horizon.length} bytes, expected ${need}`);
+    if (meta.ids !== idHash(venues.map((v) => v.id))) throw new Error('venues.json and horizon.bin are from different builds');
     this.solid = meta.layers.indexOf('solid') * meta.nAz;
     this.all = meta.layers.indexOf('all') * meta.nAz;
     this.stride = meta.layers.length * meta.nAz;

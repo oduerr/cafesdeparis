@@ -5,6 +5,7 @@ from pathlib import Path
 ARRONDISSEMENTS = ["75111", "75120"]  # INSEE codes
 BUFFER_M = 800          # margin around the districts, so that obstacles outside still count
 RES = 0.5               # raster cell, metres
+SHIFT = (-0.25, 0.25)   # IGN's own cells are centred on multiples of 0.5 m, so the raster starts a quarter metre further north-west
 AZ0, AZ_STEP, N_AZ = 48.0, 2.0, 133   # bin centres 48, 50 ... 312 degrees from true north
 EYE_HEIGHT = 1.2        # head of a seated guest above the ground, metres
 N_POINTS = 5            # sample points per terrace
@@ -21,6 +22,7 @@ TILES = DOCS / "tiles"
 
 DSM, DTM, CLS = BUILD / "dsm.npy", BUILD / "dtm.npy", BUILD / "cls.npy"
 GRID = BUILD / "grid.json"
+AWNINGS = BUILD / "awnings.npy"
 BUILDINGS = RAW / "buildings.geojson"
 DISTRICTS = RAW / "arrondissements.geojson"   # WGS84, as downloaded
 VENUE_POINTS = BUILD / "venues_points.json"
@@ -57,7 +59,7 @@ def districts():
 
 
 def extent():
-    """(xmin, ymin, xmax, ymax) of the rasters: districts + buffer, snapped outwards to 100 m."""
+    """(xmin, ymin, xmax, ymax): districts + buffer, snapped outwards to 100 m. The rasters lie SHIFT beside it."""
     b = [p.bounds for p in districts().values()]
     lo = [int((min(v[i] for v in b) - BUFFER_M) // 100 * 100) for i in (0, 1)]
     hi = [int(-(-(max(v[i] for v in b) + BUFFER_M) // 100) * 100) for i in (2, 3)]

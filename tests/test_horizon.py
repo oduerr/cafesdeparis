@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 
 from pipeline import config as C
-from pipeline.horizon import compute_horizons, convergence, encode, to_open_ground
+from pipeline import awnings
+from pipeline.horizon import compute_horizons, convergence, encode, id_hash, to_open_ground
 
 N = 800                                              # 400 m x 400 m
 GRID = dict(x0=655000.0, y1=6862400.0, res=0.5, width=N, height=N)
@@ -103,3 +104,20 @@ def test_point_in_building_moves_out():
 
 def test_encode():
     assert encode(np.array([0, .13, 10, 63.75, 89])).tolist() == [0, 1, 40, 255, 255]
+
+
+def test_id_hash():
+    assert id_hash(["foobar"]) == "bf9cf968"                        # published FNV-1a test vector
+    assert id_hash(["rb7864eea", "c0a1"]) == "3a0c263c"             # same value in tests/js/model.test.js
+
+
+def test_awnings():
+    """Facade 2 m north of the guest with an awning over him; a house of 8 m and a far kiosk must stay."""
+    fp = np.broadcast_to(S >= 2, (N, N))
+    awning = (S < 2) & (S > -2) & (np.abs(E) < 5)
+    house = (S < 2) & (S > -2) & (E > 5) & (E < 6)
+    kiosk = (S < 2) & (S > -2) & (E < -7) & (E > -10)
+    dsm, dtm, cls = scene(np.where(fp, 18, np.where(house, 8, np.where(awning | kiosk, 4, 0))))
+    got = np.zeros((N, N), bool)
+    got[tuple(awnings.find(P, dsm, dtm, cls, fp, GRID).T)] = True
+    assert got[awning & (S < 1.4)].all() and not got[house | kiosk | fp].any()

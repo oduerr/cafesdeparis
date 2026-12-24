@@ -23,8 +23,10 @@ direction). The browser computes the sun position and compares. No server, no AP
 
 ## data/build (elevation agent)
 - `dsm.npy`, `dtm.npy`: float32 [row, col], row 0 = north, 0.5 m. `grid.json`: `{x0, y1, res, width, height}`
-  (x0 = west edge, y1 = north edge; pixel centre = x0+(col+.5)*res, y1-(row+.5)*res).
+  (x0 = west edge, y1 = north edge, both on a quarter metre because IGN's cells are centred on multiples of 0.5 m; pixel centre = x0+(col+.5)*res, y1-(row+.5)*res).
 - `cls.npy`: uint8; 0 ground/low (<2 m above DTM), 1 solid (building, wall, bridge), 2 vegetation.
+- `awnings.npy`: cells [row, col] of awnings over the terraces (`python -m pipeline.awnings`, after `venues`, before
+  `tiles` and `horizon`). Both clear them in memory; `horizon.load_rasters()` returns the cleared rasters.
 - `data/raw/buildings.geojson`: IGN BD TOPO buildings (EPSG:2154) for the raster extent.
 
 ## data/build/venues_points.json (venue agent)
@@ -49,7 +51,8 @@ on open ground (outside footprints, not on the carriageway unless the terrace is
 Fields that are null may be left out.
 
 ## docs/data/horizon.bin + horizon.json (elevation agent; `python -m pipeline.horizon`)
-`horizon.json`: `{"az0":48,"azStep":2,"nAz":133,"nPoints":5,"quant":0.25,"layers":["solid","all"],"n":<venues>}`
+`horizon.json`: `{"az0":48,"azStep":2,"nAz":133,"nPoints":5,"quant":0.25,"layers":["solid","all"],"n":<venues>,"ids":"<hash>"}`
+(`ids` = 32-bit FNV-1a, 8 hex digits, of the venue ids in order, joined by a line feed; `model.js` refuses other data)
 `horizon.bin`: Uint8, order `[venue][point][layer][az]`. Value × 0.25 = obstruction elevation angle in degrees
 (255 = 63.75° or more, treat as always blocked). `solid` = buildings and terrain, `all` = also trees.
 

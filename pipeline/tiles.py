@@ -14,6 +14,7 @@ from PIL import Image
 from pyproj import Transformer
 
 from . import config as C
+from . import awnings
 
 Z, SIZE = 16, 512
 WORLD = 2 * math.pi * 6378137.0
@@ -21,9 +22,10 @@ _r = {}
 
 
 def _init():
-    """Open the rasters once per process."""
-    _r.update(dsm=np.load(C.DSM, "r"), dtm=np.load(C.DTM, "r"), cls=np.load(C.CLS, "r"),
-              g=json.loads(C.GRID.read_text()), to=Transformer.from_crs("EPSG:3857", C.CRS, always_xy=True))
+    """Open the rasters once per process ("c": the awnings are cleared in memory, the files do not change)."""
+    dsm, dtm, cls = (np.load(f, "c") for f in (C.DSM, C.DTM, C.CLS))
+    awnings.apply(dsm, dtm, cls)
+    _r.update(dsm=dsm, dtm=dtm, cls=cls, g=json.loads(C.GRID.read_text()), to=Transformer.from_crs("EPSG:3857", C.CRS, always_xy=True))
 
 
 def encode(dsm, dtm, veg):

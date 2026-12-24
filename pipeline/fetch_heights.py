@@ -1,4 +1,9 @@
-"""Download IGN LiDAR HD rasters (surface, terrain, class picture) and write one mosaic each."""
+"""Download IGN LiDAR HD rasters (surface, terrain, class picture) and write one mosaic each.
+
+The service answers with the nearest cell for the surface. With a box on whole metres all values would lie
+0.25 m too far east and south, so every request is moved by C.SHIFT: then our cells are IGN's cells. The terrain
+(bilinear) and the class picture (other grid, nearest) are sampled at the same places by the same request.
+"""
 import io
 import json
 import sys
@@ -46,11 +51,13 @@ def get(kind, xmin, ymin, xmax, ymax, res=C.RES, tries=5):
 
 
 def tile(kind, xmin, ymin, x1, y1):
-    """One tile, cut at the extent, from the cache or from IGN."""
+    """One tile, cut at the extent, from the cache or from IGN. The request is moved by C.SHIFT."""
     xmax, ymax = min(xmin + TILE_M, x1), min(ymin + TILE_M, y1)
-    f = C.RAW / "lidar" / f"{kind}_{xmin}_{ymin}_{xmax}_{ymax}.npy"
+    dx, dy = C.SHIFT
+    box = xmin + dx, ymin + dy, xmax + dx, ymax + dy
+    f = C.RAW / "lidar" / f"{kind}_{'_'.join(map(str, box))}.npy"
     if not f.exists():
-        a = get(kind, xmin, ymin, xmax, ymax)
+        a = get(kind, *box)
         tmp = f.with_suffix(".tmp")
         with open(tmp, "wb") as fh:
             np.save(fh, a)
@@ -80,7 +87,7 @@ def main():
                     fill_gaps(m, bad)
             np.save({"dsm": DSM_RAW, "dtm": C.DTM, "class": CLASS_RGB}[kind], m)
             print(f"{kind}: {m.shape} written, {time.time() - t0:.0f} s")
-    C.GRID.write_text(json.dumps(dict(x0=x0, y1=y1, res=C.RES, width=w, height=h)))
+    C.GRID.write_text(json.dumps(dict(x0=x0 + C.SHIFT[0], y1=y1 + C.SHIFT[1], res=C.RES, width=w, height=h)))
 
 
 def fill_gaps(m, bad):
