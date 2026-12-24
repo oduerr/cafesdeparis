@@ -1,0 +1,38 @@
+# cafesdeparis
+
+Which café terraces and squares in Paris are in the sun, now or at any other time? Live: **https://oduerr.github.io/cafesdeparis/**
+
+First area: 11th and 20th arrondissement. Interface in German, French and English.
+
+## How it works
+1. The surface model of the IGN laser scan (LiDAR HD, 0.5 m) contains buildings with their roofs, trees and the slope of the hills.
+2. For five points on every terrace, `pipeline/horizon.py` computes how high the surroundings stand in each direction (every 2°), once with and once without trees.
+3. The browser computes the position of the sun and compares. This works for every date without a server. The weather forecast comes from Open-Meteo.
+
+The shadows on the map are computed in the browser from the same heights (`docs/js/shadow-layer.js`, WebGL2).
+
+## Limits
+- The position of a terrace is estimated from the permit and the façade. A permit does not prove that the terrace is set up today.
+- Awnings, parasols and buildings newer than the laser scan are not known.
+- Trees count as solid from the ground to the crown.
+
+## Files
+- `docs/`: the site (no build step). `docs/data/`: venues and horizon profiles. `docs/tiles/`: height tiles.
+- `pipeline/`: Python code that builds the data. `CONTRACT.md`: file formats and conventions.
+- `tests/`, `tools/`: tests, screenshots, validation.
+
+## Rebuild
+```
+uv sync
+for m in fetch_heights fetch_buildings classify tiles fetch_venues venues horizon; do .venv/bin/python -m pipeline.$m; done
+.venv/bin/python -m pytest tests && node --test tests/js
+python3 -m http.server -d docs 8000
+```
+More districts: change `ARRONDISSEMENTS` in `pipeline/config.py` and rebuild.
+
+## Data and licences
+- IGN LiDAR HD and BD TOPO: Licence Ouverte / Etalab 2.0
+- Ville de Paris, terrace permits and street plan: ODbL
+- © OpenStreetMap contributors: ODbL. `docs/data/venues.json` is derived from these databases and is therefore also under the ODbL.
+- Company register: API Recherche d'entreprises (data.gouv.fr)
+- Weather: Open-Meteo, CC BY 4.0. Basemap: OpenFreeMap, OpenMapTiles.

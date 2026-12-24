@@ -1,0 +1,95 @@
+// The time control: bars show how many places are sunny at each time; drag anywhere on it to set the time.
+import { STEP, STEPS } from './model.js';
+
+export class TimeBar {
+  /** onChange(minutes, final) */
+  constructor(box, onChange) {
+    this.box = box;
+    this.canvas = box.querySelector('canvas');
+    this.input = box.querySelector('input');
+    this.ctx = this.canvas.getContext('2d');
+    this.k0 = 80; this.k1 = 240; this.k = 100;
+    this.counts = new Uint16Array(STEPS);
+    this.cloud = new Float32Array(STEPS).fill(1); // expected share of sunshine
+    this.max = 1;
+    this.pad = 9;
+    const set = (e, final) => {
+      const r = box.getBoundingClientRect();
+      const f = (e.clientX - r.left - this.pad) / (r.width - 2 * this.pad);
+      onChange(Math.round(this.k0 + Math.min(1, Math.max(0, f)) * (this.k1 - this.k0)) * STEP, final);
+    };
+    box.addEventListener('pointerdown', (e) => {
+      if (e.button) return;
+      box.setPointerCapture(e.pointerId);
+      this.dragging = true;
+      this.input.focus({ preventScroll: true, focusVisible: false });
+      set(e, false);
+      e.preventDefault();
+    });
+    box.addEventListener('pointermove', (e) => { if (this.dragging) set(e, false); });
+    const end = (e) => { if (this.dragging) { this.dragging = false; if (e.type === 'pointerup') set(e, true); else onChange(null, true); } };
+    box.addEventListener('pointerup', end);
+    box.addEventListener('pointercancel', end);
+    this.input.addEventListener('input', () => onChange(+this.input.value, true));
+    this.input.addEventListener('keydown', (e) => { // Page keys: one hour
+      const d = { PageUp: 60, PageDown: -60 }[e.key];
+      if (!d) return;
+      e.preventDefault();
+      onChange(Math.min(this.k1 * STEP, Math.max(this.k0 * STEP, +this.input.value + d)), true);
+    });
+    new ResizeObserver(() => this.draw()).observe(box);
+  }
+
+  setDay(k0, k1) {
+    this.k0 = k0; this.k1 = k1;
+    this.input.min = k0 * STEP;
+    this.input.max = k1 * STEP;
+  }
+
+  setTime(min, text) {
+    this.k = Math.min(this.k1, Math.max(this.k0, min / STEP));
+    this.input.value = min;
+    this.input.setAttribute('aria-valuetext', text);
+  }
+
+  draw() {
+    const w = this.box.clientWidth, h = this.box.clientHeight, dpr = Math.min(3, devicePixelRatio || 1);
+    if (!w) return;
+    if (this.canvas.width !== Math.round(w * dpr) || this.canvas.height !== Math.round(h * dpr)) {
+      this.canvas.width = Math.round(w * dpr); this.canvas.height = Math.round(h * dpr);
+    }
+    const c = this.ctx, { k0, k1, pad } = this, base = h - 19, top = 7;
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, w, h);
+    const X = (k) => pad + ((k - k0) / (k1 - k0)) * (w - 2 * pad);
+    const bw = (w - 2 * pad) / (k1 - k0);
+    c.fillStyle = '#16307a';
+    c.fillRect(X(k0) - bw / 2, top, w - 2 * pad + bw, base - top);
+    // two passes: clouds expected (grey-blue) and sun expected (yellow)
+    for (let pass = 0; pass < 2; pass++) {
+      c.fillStyle = pass ? '#ffc91f' : '#aebbdf';
+      for (let k = k0; k <= k1; k++) {
+        if (!this.counts[k] || (this.cloud[k] >= 0.35) !== !!pass) continue;
+        const y = Math.max(2, (this.counts[k] / this.max) * (base - top - 2));
+        c.fillRect(X(k) - bw / 2, base - y, bw + 0.3, y);
+      }
+    }
+    c.fillStyle = '#fff';
+    c.font = "600 13px Archivo, 'Helvetica Neue', Arial, sans-serif";
+    c.textAlign = 'center';
+    const hours = (k1 - k0) / 12, every = (w - 2 * pad) / hours > 34 ? 1 : (w - 2 * pad) / hours > 17 ? 2 : 3;
+    for (let m = Math.ceil(k0 / 12); m <= k1 / 12; m++) {
+      const x = X(m * 12);
+      c.fillRect(x - 0.5, base, 1, m % every ? 3 : 5);
+      if (m % every === 0 && x > 6 && x < w - 6) c.fillText(m, x, h - 1);
+    }
+    const x = X(this.k);
+    c.fillStyle = 'rgba(12,24,70,.55)';
+    c.fillRect(x - 3, top - 4, 6, base - top + 6);
+    c.fillStyle = '#fff';
+    c.fillRect(x - 1.5, top - 4, 3, base - top + 6);
+    c.beginPath(); c.arc(x, base, 8.5, 0, 7); c.fill();
+    c.fillStyle = '#1f6b4c';
+    c.beginPath(); c.arc(x, base, 4, 0, 7); c.fill();
+  }
+}

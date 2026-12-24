@@ -1,0 +1,1 @@
+maplibre-gl 5.24.1 (BSD-3), opening_hours 3.16.0 with suncalc and i18next (LGPL-3.0-only), Archivo (OFL 1.1)

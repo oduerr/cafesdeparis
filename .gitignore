@@ -1,0 +1,8 @@
+.venv/
+data/raw/
+data/build/
+__pycache__/
+.pytest_cache/
+.DS_Store
+node_modules/
+shots/

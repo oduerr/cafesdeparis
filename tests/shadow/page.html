@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ShadowLayer test page</title>
+<link rel="stylesheet" href="/docs/vendor/maplibre-gl.css">
+<style>html,body,#map{margin:0;height:100%}</style>
+<div id="map"></div>
+<script src="/docs/vendor/maplibre-gl.js"></script>
+<script type="module">
+// ?tiles=<url>&base=blank|positron|bright|liberty&lng=&lat=&zoom=&pitch=&bearing=&az=&el=
+import { ShadowLayer } from '/docs/js/shadow-layer.js';
+const q = new URLSearchParams(location.search);
+const num = (k, d) => (q.has(k) ? +q.get(k) : d);
+const base = q.get('base') || 'positron';
+const blank = { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#fff' } }] };
+const map = window.map = new maplibregl.Map({
+  container: 'map', fadeDuration: 0, attributionControl: false,
+  style: base === 'blank' ? blank : `https://tiles.openfreemap.org/styles/${base}`,
+  center: [num('lng', 2.3785), num('lat', 48.8585)], zoom: num('zoom', 16.5),
+  pitch: num('pitch', 0), bearing: num('bearing', 0), maxPitch: 75,
+  canvasContextAttributes: { preserveDrawingBuffer: true },
+});
+window.errors = [];
+map.on('error', (e) => window.errors.push(String(e.error && e.error.message)));
+window.ShadowLayer = ShadowLayer;
+const s = window.shadows = new ShadowLayer({ tilesUrl: q.get('tiles') || '/docs/tiles/' });
+s.setSun(num('az', 180), num('el', 30));
+s.addTo(map);
+
+// Measures GPU and CPU time of both passes (GPU: EXT_disjoint_timer_query_webgl2).
+window.timing = { on: false, cpu: [], gpu: [], blocks: [] };
+for (const name of ['_prerender', '_render']) {
+  const f = s[name];
+  s[name] = function (gl, args) {
+    const T = window.timing;
+    if (!T.on) return f.call(this, gl, args);
+    const ext = T.ext ||= gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    const query = ext && gl.createQuery();
+    if (query) gl.beginQuery(ext.TIME_ELAPSED_EXT, query);
+    const t0 = performance.now();
+    f.call(this, gl, args);
+    T.cpu.push([name, performance.now() - t0]);
+    if (query) { gl.endQuery(ext.TIME_ELAPSED_EXT); T.gpu.push([name, query]); }
+    if (name === '_prerender') T.blocks.push(this.stats.blocks);
+  };
+}
+window.gpuTimes = async () => {
+  const gl = map.painter.context.gl, out = [];
+  for (const [name, query] of window.timing.gpu) {
+    for (let i = 0; i < 100 && !gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE); i++) await new Promise((r) => setTimeout(r, 10));
+    out.push([name, gl.getQueryParameter(query, gl.QUERY_RESULT) / 1e6]);
+  }
+  return out;
+};
+
+// Shadow values (0..255) of the texels x0..x0+w of the z16 pixel grid, read from the fine texture.
+window.readShadow = (x0, y0, w, h) => {
+  const g = s._gl, gl = g.gl, buf = new Uint8Array(w * h * 4), S = g.size;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, g.fine.fbo);
+  gl.pixelStorei(gl.PACK_ROW_LENGTH, w);
+  // The texture wraps around: read up to four parts.
+  const parts = (a, n) => { const c = Math.min(n, S - (a % S)); return c < n ? [[a % S, 0, c], [0, c, n - c]] : [[a % S, 0, n]]; };
+  for (const [ty, oy, ph] of parts(y0, h)) {
+    for (const [tx, ox, pw] of parts(x0, w)) gl.readPixels(tx, ty, pw, ph, gl.RGBA, gl.UNSIGNED_BYTE, buf, (oy * w + ox) * 4);
+  }
+  gl.pixelStorei(gl.PACK_ROW_LENGTH, 0);
+  map.painter.context.setDirty();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  const b64 = (k) => {
+    let str = '';
+    for (let i = 0; i < w * h; i++) str += String.fromCharCode(buf[i * 4 + k]);
+    return btoa(str);
+  };
+  return { solid: b64(0), tree: b64(1) };
+};
+window.settled = async (timeout = 20000) => {
+  const t0 = performance.now();
+  while (performance.now() - t0 < timeout) {
+    map.triggerRepaint();
+    await new Promise((r) => map.once('render', r));
+    if (s.stats.ready && !s.stats.draft && !s.stats.blocks && (base === 'blank' || map.areTilesLoaded())) return true;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return false;
+};
+</script>

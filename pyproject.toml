@@ -1,0 +1,12 @@
+[project]
+name = "cafesdeparis"
+version = "0.1.0"
+description = "Which café terraces in Paris are in the sun, at any time"
+requires-python = ">=3.12,<3.13"
+dependencies = ["numpy", "numba", "scipy", "shapely>=2", "pyproj", "pillow", "requests", "rasterio"]
+
+[dependency-groups]
+dev = ["pytest", "pvlib", "playwright", "matplotlib"]
+
+[tool.uv]
+package = false

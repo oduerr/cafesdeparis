@@ -1,0 +1,70 @@
+# Contract between the parts
+
+Goal: for any date and time, show which café terraces (and squares) in Paris are in the sun.
+First area: 11th and 20th arrondissement. More districts must only need a change in `pipeline/config.py`.
+
+Principle: for each terrace we precompute a **horizon profile** (how high the surroundings stand in each
+direction). The browser computes the sun position and compares. No server, no API key, any date.
+
+## Conventions
+- Pipeline CRS: EPSG:2154 (Lambert-93, metres). Site: WGS84 lon/lat.
+- Azimuth: degrees clockwise from **true** north. Lambert-93 grid north differs from true north by the
+  meridian convergence (about -0.5° in Paris): the horizon engine must correct for it.
+- Heights: metres NGF (IGN69).
+- Time shown to the user: always Europe/Paris, whatever the device time zone.
+- Python: `.venv/bin/python -m pipeline.<module>`, run from the repo root. JS: plain ES modules, no build step.
+- Raw downloads: `data/raw/` (gitignored). Intermediate: `data/build/` (gitignored). Published: `docs/`.
+- Nobody except the coordinator runs git commands that write.
+
+## pipeline/config.py (elevation agent creates it first, others only read it)
+`ARRONDISSEMENTS = ["75111", "75120"]` (INSEE), `BUFFER_M = 800`, `RES = 0.5`,
+`AZ0 = 48.0`, `AZ_STEP = 2.0`, `N_AZ = 133` (bin centres 48°, 50° … 312°), `EYE_HEIGHT = 1.2`, `N_POINTS = 5`,
+`ELEV_QUANT = 0.25`, paths. The raster extent is the bounding box of the districts plus buffer, snapped to 100 m.
+
+## data/build (elevation agent)
+- `dsm.npy`, `dtm.npy`: float32 [row, col], row 0 = north, 0.5 m. `grid.json`: `{x0, y1, res, width, height}`
+  (x0 = west edge, y1 = north edge; pixel centre = x0+(col+.5)*res, y1-(row+.5)*res).
+- `cls.npy`: uint8; 0 ground/low (<2 m above DTM), 1 solid (building, wall, bridge), 2 vegetation.
+- `data/raw/buildings.geojson`: IGN BD TOPO buildings (EPSG:2154) for the raster extent.
+
+## data/build/venues_points.json (venue agent)
+List, same order as `venues.json`: `{id, points: [[x, y] × 5]}`. Points in EPSG:2154, spread along the terrace,
+on open ground (outside footprints, not on the carriageway unless the terrace is on parking spaces).
+
+## docs/data/venues.json (venue agent)
+```
+{ "generated": "ISO date", "areas": [{"id":"75111","name":"11e","bbox":[w,s,e,n]}],
+  "venues": [ {
+    "id": "stable string",
+    "name": "Le Gallière", "kind": "cafe|bar|pub|restaurant|other|square",
+    "lat": 0, "lon": 0,              // centre of the terrace, 6 decimals
+    "addr": "16 rue Freycinet", "arr": 11,
+    "terraces": [{"type":"open|closed|summer|counter|parking", "len":6.2, "wid":1.7, "season":[4,10] | null}],
+    "facing": 135 | null,            // outward normal of the façade, degrees from true north
+    "hours": "OSM opening_hours string" | null,
+    "osm": "node/123" | null, "web": "https://…" | null,
+    "src": "city|osm|both"
+  } ] }
+```
+Fields that are null may be left out.
+
+## docs/data/horizon.bin + horizon.json (elevation agent; `python -m pipeline.horizon`)
+`horizon.json`: `{"az0":48,"azStep":2,"nAz":133,"nPoints":5,"quant":0.25,"layers":["solid","all"],"n":<venues>}`
+`horizon.bin`: Uint8, order `[venue][point][layer][az]`. Value × 0.25 = obstruction elevation angle in degrees
+(255 = 63.75° or more, treat as always blocked). `solid` = buildings and terrain, `all` = also trees.
+
+## docs/tiles (elevation agent)
+`docs/tiles/16/{x}/{y}.png`: Web-Mercator XYZ, 512×512 px per z16 tile (≈0.79 m/px), RGB, lossless.
+- `v = R*256 + G`; bit 15 of v = vegetation; `(v & 0x7fff) / 10` = surface height in m NGF.
+- `B / 2` = surface height above the ground in m (clamped to 127.5). Ground height = surface − B/2.
+- `docs/tiles/meta.json`: `{"z":16,"size":512,"xmin":,"xmax":,"ymin":,"ymax":,"tiles":["x/y",…],"minHeight":,"maxHeight":}`
+
+## JS modules (docs/js)
+- `sun.js` (app agent): `sunPosition(date, lat, lon) → {azimuth, elevation}` in degrees, elevation with refraction;
+  `sunTimes(date, lat, lon) → {rise, set, noon}`.
+- `model.js` (app agent): `loadModel(baseUrl) → Model`; `model.state(i, date) → {sun, tree, shade}` (fractions of the 5
+  points: lit / shaded only by trees / shaded by buildings); `model.timeline(i, day, stepMin)`; `model.nextChange(i, date)`.
+- `weather.js` (app agent): Open-Meteo forecast for one fixed point in Paris.
+- `shadow-layer.js` (shadow agent): `new ShadowLayer({tilesUrl})`, `.addTo(map, beforeId)`, `.setSun(azimuth, elevation)`,
+  `.setVisible(bool)`, `.setTreeStrength(0..1)`, `.remove()`. Draws the real shadows of the visible part of the map.
+- Map library: MapLibre GL JS, vendored in `docs/vendor/`.

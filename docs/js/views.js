@@ -1,0 +1,143 @@
+// HTML of the list, the detail and the info dialog. Every value from the data goes through esc().
+import { t, tn, num, deg, temp, duration, distance, dateLong, dateShort, getLang, LANGS } from './i18n.js';
+import { STEP, STEPS, SHADE, PARTIAL, TREE, SUN, SET } from './model.js';
+import { stateSvg, ICONS } from './icons.js';
+import { hhmm, dayDate } from './time.js';
+import { sky } from './weather.js';
+import { UNKNOWN, CLOSED, ALWAYS } from './hours.js';
+
+export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+export const kindName = (v) => t(`kinds.${['cafe', 'bar', 'pub', 'restaurant', 'square'].includes(v.kind) ? v.kind : 'other'}`);
+export const outOfSeason = (v, day) => {
+  const m = +day.slice(5, 7);
+  return !!v.terraces?.length && v.terraces.every((x) => x.season && (m < x.season[0] || m > x.season[1]));
+};
+export const stateName = (code, leaves) => t(`states.${code === TREE && !leaves ? 'light' : ['shade', 'partial', 'tree', 'sun', 'set'][code]}`);
+
+export function hoursText(H, v, i, k) {
+  const s = H.at(i, k);
+  if (s === ALWAYS) return t('alwaysOpen');
+  if (s === UNKNOWN) return t('unknown');
+  const e = H.until(i, k);
+  if (s === CLOSED) return e >= 1440 || H.at(i, e / STEP) === UNKNOWN ? t('closed') : `${t('closed')}, ${t('opensAt', { t: hhmm(e) })}`;
+  return e >= 1440 ? t('openLate') : t('openUntil', { t: hhmm(e) });
+}
+
+/** Sun over the day as a CSS gradient. */
+function strip(D, i) {
+  const x = (m) => `${(((m / STEP - D.k0) / (D.k1 - D.k0)) * 100).toFixed(1)}%`;
+  const stops = D.periods(i).map((p) => `transparent ${x(p.from)},#f0b400 ${x(p.from)},#f0b400 ${x(p.to)},transparent ${x(p.to)}`);
+  return stops.length ? `background-image:linear-gradient(90deg,${stops.join(',')})` : '';
+}
+
+export function rowHtml(v, i, D, k, H, dist) {
+  const code = D.code(i, k), off = outOfSeason(v, D.day);
+  const next = code === SUN ? D.sunnyUntil(i, k) : D.sunnyFrom(i, k);
+  let a, b = '';
+  if (code === SUN) { a = t('until', { t: hhmm(next * STEP) }); b = t('sunRest', { d: duration((next - k) * STEP) }); }
+  else if (next >= 0 && D.good[i * STEPS + k] === 0) { a = t('from', { t: hhmm(next * STEP) }); b = t('sunFor', { d: duration((D.sunnyUntil(i, next) - next) * STEP) }); }
+  else if (code === PARTIAL) a = t('partRow');
+  else if (code === TREE) a = t(D.leaves ? 'treeRow' : 'lightRow');
+  else a = t('noSun');
+  const mt = [v.kind !== 'other' && kindName(v), off ? t('offShort') : H && hoursText(H, v, i, k), dist == null ? v.addr : distance(dist)].filter(Boolean).map(esc).join(' · ');
+  return `<li><button class="row${next < 0 && code !== SUN ? ' dim' : ''}" type="button" data-i="${i}">${stateSvg(code).replace('aria-hidden="true"', `role="img" aria-label="${esc(stateName(code, D.leaves))}"`)}`
+    + `<span><span class="nm">${esc(v.name)}</span><span class="mt" style="display:block">${mt}</span></span>`
+    + `<span class="rt"><b>${a}</b>${b ? `<small>${b}</small>` : ''}</span><span class="strip" style="${strip(D, i)}"></span></button></li>`;
+}
+
+export function verdict(D, i, k) {
+  const code = D.code(i, k), next = D.sunnyFrom(i, k);
+  if (code === SUN) return t('sunUntil', { t: hhmm(D.sunnyUntil(i, k) * STEP) });
+  if (next >= 0 && next > k) return t(code === PARTIAL ? 'sunFromPart' : 'sunFrom', { t: hhmm(next * STEP) });
+  if (code === PARTIAL || (code === TREE && !D.leaves)) return stateName(code, D.leaves);
+  return D.sunnyFrom(i, 0) < 0 ? t('noneDay') : t('noMore');
+}
+
+export function detailHead(v, i, D, k) {
+  return `<div class="dhead"><button class="icb" id="back" type="button" aria-label="${t('back')}">${ICONS.back}</button>`
+    + `<h2 class="big" id="dname" tabindex="-1">${esc(v.name)}</h2>`
+    + `<button class="icb" id="share" type="button" aria-label="${t('share')}">${ICONS.share}</button></div>`
+    + `<p class="verdict" id="verdict">${verdictHtml(D, i, k)}</p>`;
+}
+export const verdictHtml = (D, i, k) => `${stateSvg(D.code(i, k))}<span>${esc(verdict(D, i, k))}</span>`;
+
+export function sunBar(D, i) {
+  const { k0, k1 } = D;
+  let sun = '', tree = '';
+  const run = (get, draw) => { // joins equal columns
+    for (let k = k0; k <= k1;) {
+      const s = get(k); let e = k + 1;
+      while (e <= k1 && get(e) === s) e++;
+      if (s) draw(k - k0, e - k, s);
+      k = e;
+    }
+  };
+  const raw = (k) => D.raw[i * STEPS + k];
+  run((k) => raw(k) & 7, (x, w, s) => { sun += `<rect x="${x}" y="${50 - s * 10}" width="${w}" height="${s * 10}"/>`; });
+  run((k) => (raw(k) >> 3 ? raw(k) : 0), (x, w, r) => { const s = r & 7, n = r >> 3; tree += `<rect x="${x}" y="${50 - (s + n) * 10}" width="${w}" height="${n * 10}"/>`; });
+  let hours = '';
+  const every = k1 - k0 > 150 ? 3 : 2;
+  for (let h = Math.ceil(k0 / 12 / every) * every; h <= k1 / 12; h += every) {
+    const p = ((h * 12 - k0) / (k1 - k0)) * 100;
+    if (p > 2 && p < 97) hours += `<span style="left:${p.toFixed(1)}%">${h}:00</span>`;
+  }
+  return `<div class="sbwrap"><svg class="sunbar" id="sunbar" viewBox="0 0 ${k1 - k0} 50" preserveAspectRatio="none" role="img" aria-label="${esc(t('dayBar'))}: ${esc(periodsText(D, i))}">`
+    + `<defs><pattern id="tr" width="3" height="6" patternUnits="userSpaceOnUse" patternTransform="skewX(-20)"><rect width="3" height="6" fill="#a9c26a"/><rect width="1.1" height="6" fill="#1f5b42"/></pattern></defs>`
+    + `<g fill="url(#tr)">${tree}</g><g fill="#ffc91f">${sun}</g></svg><i></i></div><div class="hrs" aria-hidden="true">${hours}</div>`
+    + `<p class="lg"><span style="--c:#ffc91f">${t('legendSun')}</span>${tree ? `<span class="trees">${t('legendTree')}</span>` : ''}<span style="--c:var(--shade)">${t('legendShade')}</span></p>`;
+}
+const periodsText = (D, i) => {
+  const p = D.periods(i);
+  return p.length ? p.map((x) => `${hhmm(x.from)}–${hhmm(x.to)}`).join(', ') : t('noPeriods');
+};
+
+export function weatherHtml(w, past, failed) {
+  if (failed) return t('wxFail');
+  if (past) return t('wxPast');
+  if (!w) return t('wxNone');
+  return `${t('wxDetail', { sky: cap(t(`sky.${sky(w)}`)), t: temp(w.temp), n: Math.round(w.sun * 60) })}${w.days > 7 ? ` <small>${t('wxTrend')}</small>` : ''}`;
+}
+
+export function detailBody(v, i, D, k, H, dist, refName) {
+  const web = /^https?:\/\//i.test(v.web || '') ? v.web : null;
+  const osm = /^(node|way|relation)\/\d+$/.test(v.osm || '') ? `https://www.openstreetmap.org/${v.osm}` : null;
+  const per = D.periods(i);
+  const ter = (v.terraces || []).filter((x, n, a) => a.findIndex((y) => y.type === x.type) === n);
+  const off = (x) => outOfSeason({ terraces: [x] }, D.day);
+  const dl = [
+    [t('periods'), per.length ? per.map((p) => `${hhmm(p.from)}–${hhmm(p.to)} (${duration(p.to - p.from)})`).join('<br>') : t('noPeriods')],
+    [t('weather'), '<span id="dwx"></span>'],
+    (ter.length || v.src === 'osm') && v.kind !== 'square' && [t('terrace'), ter.map((x) => `${esc(t(`terraces.${x.type}`))}${off(x) ? `<small>${t('offSeason')}</small>` : ''}`).join('<br>') + (v.src === 'osm' ? `<small id="guess">${t('guess')}</small>` : '')],
+    [t('hours'), `<span id="dopen">${esc(cap(hoursText(H, v, i, k)))}</span>${v.hours ? `<small>${esc(v.hours.replace(/([;,])(?=\S)/g, '$1 '))}</small>` : ''}`],
+    v.addr && [t('address'), `${esc(v.addr)}${v.arr ? `, 750${String(v.arr).padStart(2, '0')} Paris` : ''}`],
+  ].filter(Boolean);
+  return `<div class="det"><h3 class="vh">${t('dayBar')}</h3>${sunBar(D, i)}<p class="note" style="padding-inline:0" id="dpoints"></p>`
+    + `<dl>${dl.map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('')}</dl>`
+    + (dist == null ? '' : `<p class="note" style="padding-inline:0">${distance(dist)} ${esc(refName)}, ${t('walk', { m: duration(Math.max(1, Math.round((dist * 1.25) / 78))) })}</p>`)
+    + `<p class="links"><a href="https://www.google.com/maps/dir/?api=1&travelmode=walking&destination=${+v.lat},${+v.lon}" target="_blank" rel="noopener noreferrer">${t('route')}</a>`
+    + (web ? `<a href="${esc(web)}" target="_blank" rel="noopener noreferrer">${t('website')}</a>` : '')
+    + (osm ? `<a href="${osm}" target="_blank" rel="noopener noreferrer">${t('osm')}</a>` : '') + '</p></div>';
+}
+
+export function aboutHtml(areas, generated) {
+  const link = (u, s) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${s}</a>`;
+  const etalab = link('https://www.etalab.gouv.fr/licence-ouverte-open-licence/', 'Licence Ouverte Etalab 2.0');
+  const odbl = link('https://opendatacommons.org/licenses/odbl/', 'ODbL');
+  const names = { de: 'Deutsch', fr: 'Français', en: 'English' };
+  return `<div class="ab"><div class="top"><h2 id="ab-t">${t('aboutTitle')}</h2><button type="button" data-close aria-label="${t('close')}">${ICONS.close}</button></div>`
+    + `<div class="langs" role="group" aria-label="${t('language')}">${LANGS.map((l) => `<button class="chip" type="button" data-lang="${l}" lang="${l}" aria-pressed="${l === getLang()}">${names[l]}</button>`).join('')}</div>`
+    + `<h3>${t('legend')}</h3><ul class="legend">${[[SUN, 'sun'], [PARTIAL, 'partial'], [TREE, 'tree'], [SHADE, 'shade'], [SET, 'set']].map(([c, n]) => `<li>${stateSvg(c)}${t(`states.${n}`)}${c === TREE ? ` / ${t('states.light')}` : ''}</li>`).join('')}</ul><p>${t('chartHelp')}</p>`
+    + `<h3>${t('method')}</h3><p>${t('methodText')}</p><h3>${t('limits')}</h3><p>${t('limitsText')}</p><h3>${t('privacy')}</h3><p>${t('privacyText')}</p>`
+    + `<h3>${t('sources')}</h3><ul class="src">`
+    + `<li>${link('https://geoservices.ign.fr/lidarhd', 'IGN LiDAR HD')}, ${link('https://geoservices.ign.fr/bdtopo', 'IGN BD TOPO')}: ${etalab}</li>`
+    + `<li>${link('https://opendata.paris.fr/explore/dataset/terrasses-autorisations/', 'Ville de Paris, terrasses')}, ${link('https://opendata.paris.fr/', 'plan de voirie')}: ${odbl}</li>`
+    + `<li>${link('https://recherche-entreprises.api.gouv.fr/', 'API Recherche d’entreprises')} (data.gouv.fr): ${etalab}</li>`
+    + `<li>${link('https://www.openstreetmap.org/copyright', '© OpenStreetMap')}: ${odbl}</li>`
+    + `<li>${link('https://openfreemap.org', 'OpenFreeMap')}, ${link('https://www.openmaptiles.org/', '© OpenMapTiles')}</li>`
+    + `<li>${link('https://open-meteo.com/', 'Open-Meteo')}: ${link('https://creativecommons.org/licenses/by/4.0/', 'CC BY 4.0')}</li>`
+    + `<li>${link('https://maplibre.org/', 'MapLibre GL JS')} (BSD), ${link('https://github.com/opening-hours/opening_hours.js', 'opening_hours.js')} (LGPL 3.0), Archivo (OFL)</li></ul>`
+    + `<p class="sub">${areas.length ? `${t('area')}: Paris ${areas.map((a) => esc(a.name)).join(', ')}. ` : ''}${/^\d{4}-\d\d-\d\d/.test(generated || '') ? t('dataDate', { d: dateLong(dayDate(generated.slice(0, 10))) }) : ''}</p></div>`;
+}
+export { t, tn, num, deg, temp, dateShort, dateLong, cap };

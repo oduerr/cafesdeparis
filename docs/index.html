@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Cafés de Paris in der Sonne</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Which café terraces and squares in Paris are in the sun, now or at any other time? Real shadows of buildings and trees, with the weather forecast.">
+<meta name="theme-color" content="#1d3c8f">
+<meta property="og:title" content="Cafés de Paris au soleil">
+<meta property="og:description" content="Quelles terrasses sont au soleil, maintenant ou samedi à 17 h ?">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="preload" href="vendor/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="vendor/maplibre-gl.css">
+<link rel="stylesheet" href="css/app.css">
+<link rel="modulepreload" href="js/app.js">
+<script src="vendor/maplibre-gl.js" defer></script>
+<script src="js/app.js" type="module"></script>
+</head>
+<body>
+<h1 class="vh" id="title">Cafés de Paris in der Sonne</h1>
+<div id="map"></div>
+
+<header id="top">
+  <div id="searchbox">
+    <svg class="ic" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6"/><path d="M15.2 15.2L20 20"/></svg>
+    <input id="q" type="text" inputmode="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" role="combobox" aria-expanded="false" aria-controls="hits" aria-autocomplete="list">
+    <button id="q-clear" type="button" hidden></button>
+    <ul id="hits" role="listbox" hidden></ul>
+  </div>
+  <div id="tools">
+    <button id="locate" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><path d="M12 2.5V6M12 18v3.5M2.5 12H6M18 12h3.5"/></svg></button>
+    <button id="shadows" type="button" aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 11V4h7v7z" fill="none"/><path d="M4 11h7V4l9 9v7h-7z" fill="currentColor"/></svg></button>
+    <button id="about-btn" type="button" aria-haspopup="dialog"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.1"/></svg></button>
+  </div>
+</header>
+
+<main id="sheet">
+  <button id="grip" type="button" aria-controls="scroll"><span></span></button>
+  <div id="head" aria-live="off"><p class="big" id="loading"></p></div>
+  <div id="scroll"></div>
+</main>
+
+<section id="dock">
+  <div id="days" hidden></div>
+  <div id="clock">
+    <output id="time" for="slider">--:--</output>
+    <button id="day" type="button" aria-expanded="false" aria-controls="days"><span id="day-name"></span><span id="wx"></span></button>
+    <button id="now" type="button"></button>
+  </div>
+  <div id="bar">
+    <canvas id="chart"></canvas>
+    <input id="slider" type="range" step="5">
+  </div>
+</section>
+
+<div id="toast" role="status"></div>
+<p class="vh" id="live" aria-live="polite"></p>
+<dialog id="about"></dialog>
+<noscript><p class="noscript">This page needs JavaScript.</p></noscript>
+</body>
+</html>
