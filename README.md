@@ -11,6 +11,8 @@ First area: 11th and 20th arrondissement. Interface in German, French and Englis
 
 The shadows on the map are computed in the browser from the same heights (`docs/js/shadow-layer.js`, WebGL2).
 
+Optional **3D view** of a place (`docs/js/view3d.js`): from above with real roofs, trees, shadows and the run of the sun (`scene3d.js`, own WebGL2), or from the terrace chair (`chair.js`, 2D canvas). Nothing of it is loaded before the tap on "3D". Windows and façades are decoration; the state always comes from the list.
+
 ## Limits
 - The position of a terrace is estimated from the permit and the façade. A permit does not prove that the terrace is set up today.
 - Awnings, parasols and buildings newer than the laser scan are not known.

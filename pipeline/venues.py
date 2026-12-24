@@ -1076,6 +1076,15 @@ def main():
     file.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
     config.VENUE_POINTS.write_text(json.dumps(
         [{"id": v["id"], "points": [[round(x, 2), round(y, 2)] for x, y in p]} for v, p in zip(venues, points)]))
+    from .horizon import id_hash                          # late: loads numba
+    # The sample points for the 3D view, loaded only there: metres east and north (true) of lat/lon of the venue.
+    rel = []
+    for v, p in zip(venues, points):
+        ll = [TO_WGS(x, y) for x, y in p]
+        rel.append([[round(math.radians(lon - v["lon"]) * 6371000 * math.cos(math.radians(v["lat"])), 1),
+                     round(math.radians(lat - v["lat"]) * 6371000, 1)] for lon, lat in ll])
+    (config.DOCS_DATA / "points.json").write_text(json.dumps(
+        {"ids": id_hash(v["id"] for v in venues), "points": rel}, separators=(",", ":")))
     print(len(venues), "venues", dict(stats))
     print("also café", sum("also" in v for v in venues), " unsure", sum("unsure" in v for v in venues))
     for k in ("kind", "src", "arr"):

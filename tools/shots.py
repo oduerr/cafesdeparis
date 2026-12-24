@@ -17,13 +17,22 @@ a = argparse.ArgumentParser()
 a.add_argument("out", type=Path)
 a.add_argument("--only", default="")
 a.add_argument("--browser", default="chrome")
+a.add_argument("--stub", action="store_true", help="stand-in for the 3D scene")
 A = a.parse_args()
+STUB = A.stub or not (DOCS / "js/scene3d.js").exists()
 A.out.mkdir(parents=True, exist_ok=True)
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
+
+    def do_GET(self):
+        if STUB and self.path.split("?")[0].endswith("/js/scene3d.js"):
+            data = (Path(__file__).parent / "scene3d_stub.js").read_bytes()
+            self.send_response(200); self.send_header("Content-Type", "text/javascript"); self.send_header("Content-Length", str(len(data))); self.end_headers()
+            return self.wfile.write(data)
+        super().do_GET()
 
 
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(DOCS)))
@@ -32,7 +41,37 @@ BASE = f"http://127.0.0.1:{srv.server_port}/"
 
 SUMMER, WINTER = "#d=2026-06-15&t=17:00", "#d=2026-12-24&t=13:00"
 # name, (w, h, dpr), language, hash, steps
+def view3d(mode="top", nth=0, name=""):
+    def step(p):
+        if name:  # a certain place
+            p.evaluate("(n)=>{location.hash=`#v=${__app.M.venues.find(v=>v.name.toLowerCase().includes(n)).id}&d=${__app.S.day}&t=${String(Math.floor(__app.S.min/60)).padStart(2,'0')}:${String(__app.S.min%60).padStart(2,'0')}`}", name)
+        else:
+            p.click(f"#list .row >> nth={nth}")
+        p.wait_for_selector("#open3d"); p.wait_for_timeout(700)
+        p.click("#open3d"); p.wait_for_selector("#v3mode")
+        if mode == "chair":
+            p.click("[data-m=chair]")
+        p.wait_for_timeout(2500)
+    return step
+
+
+CH = view3d("chair", name="charbon")
 SHOTS = [
+    ("v3-detail", (390, 660, 2), "de-DE", WINTER, lambda p: p.click("#list .row >> nth=0")),
+    ("v3-top-390", (390, 660, 2), "de-DE", SUMMER, view3d(name="charbon")),
+    ("v3-top-1440", (1440, 900, 1), "de-DE", SUMMER, view3d(name="charbon")),
+    ("v3-top-834", (834, 1194, 2), "fr-FR", SUMMER, view3d(name="charbon")),
+    ("v3-top-412", (412, 860, 2), "de-DE", "#d=2026-09-23&t=14:00", view3d(name="charbon")),
+    ("v3-chair-390", (390, 660, 2), "de-DE", SUMMER, CH),
+    ("v3-chair-412", (412, 860, 2), "fr-FR", "#d=2026-09-23&t=14:00", CH),
+    ("v3-chair-834", (834, 1194, 2), "en-GB", SUMMER, CH),
+    ("v3-chair-1440", (1440, 900, 1), "de-DE", SUMMER, CH),
+    ("v3-winter-390", (390, 660, 2), "de-DE", WINTER, CH),
+    ("v3-winter-1440", (1440, 900, 1), "en-GB", WINTER, view3d("chair")),
+    ("v3-winter-sun", (412, 860, 2), "de-DE", WINTER, view3d("chair")),
+    ("v3-evening", (412, 860, 2), "de-DE", "#d=2026-06-15&t=21:15", view3d("chair")),
+    ("v3-park", (390, 660, 2), "de-DE", "#d=2026-11-25&t=13:00", view3d("chair", name="lachaise")),
+    ("v3-land", (844, 390, 2), "fr-FR", SUMMER, CH),
     ("phone-summer", (390, 844, 2), "de-DE", SUMMER, None),
     ("phone-winter", (390, 844, 2), "de-DE", WINTER, None),
     ("phone-days", (390, 844, 2), "de-DE", WINTER, lambda p: p.click("#day")),

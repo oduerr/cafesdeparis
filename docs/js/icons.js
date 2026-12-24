@@ -31,6 +31,7 @@ const line = (d) => `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true" fill
 export const ICONS = {
   back: line('<path d="M15 5l-7 7 7 7"/>'),
   share: line('<path d="M12 15V4M8 7.5 12 3.5l4 4M5 12v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-7"/>'),
+  cube: line('<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/>'),
   close: line('<path d="M6 6l12 12M18 6L6 18"/>'),
 };
 const cloud = '<path d="M7 18a4 4 0 0 1-.4-8A5.5 5.5 0 0 1 17.2 9.5 4.3 4.3 0 0 1 17 18z" fill="#fff"/>';

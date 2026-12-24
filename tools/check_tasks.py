@@ -1,6 +1,6 @@
 """Real tasks, keyboard, failures and speed.
 
-.venv/bin/python tools/check_tasks.py OUTDIR [--browser chrome|webkit|firefox] [group ...]
+.venv/bin/python tools/check_tasks.py OUTDIR [--browser chrome|webkit|firefox] [--stub] [group ...]
 Without a group: all groups at the same time as own processes, each with its own folder, then `speed` alone.
 """
 import functools
@@ -19,6 +19,8 @@ ARGS = sys.argv[1:]
 BROWSER = "chrome"
 if "--browser" in ARGS:
     n = ARGS.index("--browser"); BROWSER = ARGS[n + 1]; del ARGS[n:n + 2]
+STUB = "--stub" in ARGS or not (DOCS / "js/scene3d.js").exists()  # the 3D scene is replaced by tools/scene3d_stub.js
+ARGS = [x for x in ARGS if x != "--stub"]
 OUT = Path(ARGS[0])
 OUT.mkdir(parents=True, exist_ok=True)
 
@@ -32,6 +34,10 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         if Quiet.down and self.path.split("?")[0].endswith(".png") and "/tiles/" in self.path:
             return self.send_error(503)
+        if STUB and self.path.split("?")[0].endswith("/js/scene3d.js"):
+            data = (Path(__file__).parent / "scene3d_stub.js").read_bytes()
+            self.send_response(200); self.send_header("Content-Type", "text/javascript"); self.send_header("Content-Length", str(len(data))); self.end_headers()
+            return self.wfile.write(data)
         super().do_GET()
 
 
@@ -250,7 +256,7 @@ def regressions(b):
     p.wait_for_timeout(700)
     ok("16 few history writes", p.evaluate("__n") < 40 and not p.errs, f"{p.evaluate('__n')} for 160 changes")
     # 20
-    p = page(b, wait=False, init="HTMLCanvasElement.prototype.getContext=(o=>function(t,...a){return /webgl/.test(t)?null:o.call(this,t,...a)})(HTMLCanvasElement.prototype.getContext)"); p.wait_for_timeout(1200)
+    p = page(b, wait=False, hash_="#d=2026-06-15&t=17:00", init="HTMLCanvasElement.prototype.getContext=(o=>function(t,...a){return /webgl/.test(t)?null:o.call(this,t,...a)})(HTMLCanvasElement.prototype.getContext)"); p.wait_for_timeout(1200)
     p.fill("#q", "gambetta"); p.keyboard.press("Enter"); p.wait_for_timeout(500)
     ok("20 without WebGL the search sorts the list", "\u00a0m" in p.locator("#list .row >> nth=0").inner_text(), p.locator("#list .row >> nth=0").inner_text().replace("\n", " | "))
     # 21
@@ -470,6 +476,164 @@ def polish(b):
             for c in b.contexts:
                 c.close()
 
+WATCH = """window.__gl=0;window.__asked=[];const f=window.fetch;window.fetch=function(u,...a){window.__asked.push(String(u.url||u));return f.call(this,u,...a)};"""
+
+
+def view3d(b):
+    """The optional 3D view: loaded on a tap, closed by button, Escape and Back, part of the address."""
+    day = "#d=2026-06-15&t=17:00"
+    p = page(b, 390, 660, hash_=day, init=WATCH, prep=sunny)
+    seen = []
+    p.on("request", lambda r: seen.append(r.url))
+    loaded = lambda: p.evaluate("performance.getEntriesByType('resource').map(r=>r.name).filter(n=>/scene3d|view3d|chair|points/.test(n)).map(n=>n.split('/').pop().split('?')[0]).sort()")
+    p.click("#list .row >> nth=0"); p.wait_for_timeout(700)
+    ok("3D: nothing is loaded before the tap", loaded() == [], loaded())
+    bb = p.locator("#open3d").bounding_box(); dock = p.locator("#dock").bounding_box()
+    ok("3D: button visible without scrolling, 44 px", bb["height"] >= 44 and bb["width"] >= 44 and bb["y"] + bb["height"] < dock["y"], bb)
+    name, before, hist = p.inner_text("#dname"), p.inner_text("#verdict"), p.evaluate("history.length")
+    p.click("#open3d"); p.wait_for_function("window.__app.view && window.__app.view.scene")
+    ok("3D: loaded after the tap", [x for x in loaded() if x != "scene3d-worker.js"] == ["chair.js", "points.json", "scene3d.js", "view3d.js"], loaded())
+    ok("3D: name, state, address", p.inner_text("#v3name") == name and p.inner_text("#v3state") == before and "3d=1" in p.url, (p.inner_text("#v3state"), p.url.split("#")[1]))
+    ok("3D: focus moves into the view", p.evaluate("document.activeElement.id") == "v3name")
+    ok("3D: one more entry in the history", p.evaluate("history.length") == hist + 1)
+    if STUB:
+        o = p.evaluate("(()=>{const o=window.__scenes.last.options,v=__app.M.venues[__app.S.sel];return [o.lat===v.lat&&o.lon===v.lon,o.points.length,o.tilesUrl.endsWith('/tiles/'),o.reducedMotion]})()")
+        ok("3D: options of the scene", o == [True, 5, True, False], o)
+        agree = "(()=>{const s=window.__scenes.last,D=__app.D,i=__app.S.sel,lit=new Set(D.periods(i).flatMap(p=>Array.from({length:(p.to-p.from)/5},(_,q)=>p.from+q*5)));return s.path.every(q=>(q.state==='sun')===lit.has(q.min))&&s.path.length>50})()"
+        ok("3D: path has the colours of the list", p.evaluate(agree))
+    shadows = "window.__shadow ? window.__shadow.visible ?? window.__shadow._visible : null"
+    print("     shadow layer visible:", p.evaluate(shadows))
+    bar = p.locator("#bar").bounding_box()
+    p.mouse.move(bar["x"] + 60, bar["y"] + 25); p.mouse.down(); p.mouse.move(bar["x"] + 120, bar["y"] + 25, steps=6); p.mouse.up(); p.wait_for_timeout(300)
+    if STUB:
+        ok("3D: the time bar moves the sun", p.evaluate("(()=>{const D=__app.D,k=Math.round(__app.S.min/5),s=window.__scenes.last.sun;return Math.abs(s.az-D.az[k])<.01&&Math.abs(s.el-D.el[k])<.01})()"), p.inner_text("#time"))
+    ok("3D: the text follows", p.inner_text("#v3state") == p.evaluate("document.querySelector('#verdict').textContent"), p.inner_text("#v3state"))
+    p.click("[data-m=chair]"); p.wait_for_timeout(200)
+    ok("3D: chair: address and pressed state", "3d=chair" in p.url or p.wait_for_timeout(400) or "3d=chair" in p.url, p.url.split("#")[1])
+    label = p.get_attribute("#v3chair", "aria-label")
+    ok("3D: chair says time and state", p.inner_text("#v3state") in label, label)
+    c = p.locator("#v3chair").bounding_box(); t0 = p.inner_text("#time")
+    p.mouse.move(c["x"] + 120, c["y"] + 250); p.mouse.down(); p.mouse.move(c["x"] + 300, c["y"] + 250, steps=8)
+    p.wait_for_timeout(250)  # WebKit draws the last move a little later
+    x = p.evaluate("__app.view.L.X(__app.view.now.az)")
+    p.mouse.up(); p.wait_for_timeout(700)
+    ok("3D: dragging in the sky sets the time, the sun is below the finger", p.inner_text("#time") != t0 and abs(x - 300) < 6, (t0, p.inner_text("#time"), x))
+    p.click("#day"); p.wait_for_timeout(150); p.click("#days [data-day] >> nth=1"); p.wait_for_timeout(300)
+    ok("3D: another day", p.evaluate("__app.view.path.length===__app.D.k1-__app.D.k0+3") and p.evaluate("__app.view.now.D.day !== '2026-06-15' && __app.S.day === __app.view.now.D.day"), p.inner_text("#v3state"))
+    p.keyboard.press("Escape"); p.wait_for_timeout(600)
+    ok("3D: Escape closes only the view", p.is_hidden("#view3d") and p.is_visible("#dname") and "3d=" not in p.url and "v=" in p.url, p.url.split("#")[1])
+    ok("3D: focus goes back to the button", p.evaluate("document.activeElement.id") == "open3d")
+    ok("3D: the map works again", p.evaluate("!document.querySelector('#map').inert && !document.querySelector('#sheet').inert && getComputedStyle(document.querySelector('#map')).visibility") == "visible")
+    p.click("#open3d"); p.wait_for_selector("#v3mode"); p.wait_for_timeout(300)
+    ok("3D: remembers the perspective", p.get_attribute("[data-m=chair]", "aria-pressed") == "true")
+    p.go_back(); p.wait_for_timeout(400)
+    ok("3D: Back closes the view", p.is_hidden("#view3d") and p.is_visible("#dname"))
+    p.go_forward(); p.wait_for_timeout(600)
+    ok("3D: Forward opens it again", p.is_visible("#view3d") and "3d=chair" in p.url)
+    url = p.url
+    p.click("#v3close"); p.wait_for_timeout(500); p.go_back(); p.wait_for_timeout(500)
+    ok("3D: then Back closes the place", not p.locator("#dname").count() and "v=" not in p.url, p.url.split("#")[-1])
+    ok("3D: no errors", not p.errs, p.errs)
+    # a shared link
+    q = page(b, 1440, 900, hash_="#" + url.split("#")[1], prep=sunny); q.wait_for_selector("#v3mode")
+    ok("3D: shared link opens the view", q.inner_text("#v3name") == name and q.get_attribute("[data-m=chair]", "aria-pressed") == "true")
+    q.click("#back"); q.wait_for_timeout(500)
+    ok("3D: back to the list closes view and place", q.is_hidden("#view3d") and "v=" not in q.url and q.locator("#list .row").count() > 0, q.url)
+    q.click("#list .row >> nth=1"); q.wait_for_timeout(600); q.click("#open3d"); q.wait_for_selector("#v3mode"); q.wait_for_timeout(400); q.click("#back"); q.wait_for_timeout(700)
+    ok("3D: the same with own entries in the history", q.is_hidden("#view3d") and "v=" not in q.url and "3d" not in q.url, q.url)
+    q.click("#list .row >> nth=1"); q.wait_for_timeout(500); q.click("#open3d"); q.wait_for_selector("#v3mode"); q.wait_for_timeout(300)
+    q.fill("#q", "charbon"); q.keyboard.press("Enter"); q.wait_for_timeout(900)
+    ok("3D: another place from the search", "Charbon" in q.inner_text("#v3name") and q.inner_text("#v3name") == q.inner_text("#dname"), q.inner_text("#v3name"))
+    q.click("#about-btn"); q.click("[data-lang=fr]"); q.keyboard.press("Escape"); q.wait_for_timeout(600)
+    ok("3D: change of the language", q.is_visible("#view3d") and "D’en haut" in q.inner_text("#v3mode"), q.inner_text("#v3mode"))
+    ok("3D: no errors on the wide screen", not q.errs, q.errs)
+    # the user's setting for the shadows comes back, and the layer is hidden meanwhile
+    s = page(b, hash_=day, prep=sunny); s.wait_for_function("window.__shadow"); s.evaluate("(()=>{window.__vis=[];const f=__shadow.setVisible.bind(__shadow);__shadow.setVisible=v=>{__vis.push(v);f(v)}})()")
+    for on in (True, False):
+        if not on:
+            s.click("#shadows")
+        s.click("#list .row >> nth=0"); s.wait_for_timeout(500); s.click("#open3d"); s.wait_for_selector("#v3mode"); s.wait_for_timeout(400)
+        during = s.evaluate("__vis.at(-1)")
+        s.keyboard.press("Escape"); s.wait_for_timeout(500)
+        ok(f"3D: shadows {on}: hidden in the view, then as before", during is False and s.evaluate("__vis.at(-1)") is on, (during, s.evaluate("__vis.at(-1)")))
+        s.keyboard.press("Escape"); s.wait_for_timeout(500)
+    # a day without sun
+    w = page(b, 390, 660, hash_="#d=2026-12-24&t=13:00", prep=sunny)
+    i = w.evaluate("(()=>{const D=__app.D;for(let i=0;i<__app.M.n;i++)if(!D.raw.subarray(i*288,(i+1)*288).some(x=>x))return __app.M.venues[i].id})()")
+    w.evaluate(f"location.hash='#v={i}&d=2026-12-24&t=13:00&3d=chair'"); w.wait_for_selector("#v3mode"); w.wait_for_timeout(400)
+    ok("3D: address typed by hand, day behind the roofs", "hinter den Dächern" in w.inner_text("#v3state"), w.inner_text("#v3state"))
+
+
+def view3d_errors(b):
+    """Errors of the 3D view, and ten times open and close."""
+    day = "#d=2026-06-15&t=17:00"
+    c = page(b, hash_=day, prep=sunny)
+    c.click("#list .row >> nth=0"); c.wait_for_timeout(500); c.click("#open3d"); c.wait_for_function("window.__app.view && window.__app.view.scene")
+    ok("3D: mark while the scene runs", c.evaluate("sessionStorage.getItem('scene3d')") == "1")
+    c.reload(); c.wait_for_function("window.__app && window.__app.view && window.__app.view.scene", timeout=15000)
+    ok("3D: a normal reload opens the scene again", c.evaluate("window.__app.view.mode") == "top")
+    c.evaluate("addEventListener('pagehide', () => sessionStorage.setItem('scene3d', '1'))")  # as after a crash: the mark is left
+    c.reload(); c.wait_for_selector("#v3mode", timeout=15000); c.wait_for_timeout(900)
+    ok("3D: after a crash the chair opens, with a message", c.evaluate("window.__app.view.mode") == "chair" and "Vom Stuhl" not in c.inner_text("#toast") and "Stuhl" in c.inner_text("#toast"), c.inner_text("#toast"))
+    c.keyboard.press("Escape"); c.wait_for_timeout(300)
+    ok("3D: no mark after closing", c.evaluate("sessionStorage.getItem('scene3d')") is None)
+    p = page(b, hash_=day, prep=sunny)
+    down = [True]
+    p.route("**/view3d.js*", lambda r: r.abort() if down[0] else r.continue_())
+    p.click("#list .row >> nth=0"); p.wait_for_timeout(500); p.click("#open3d"); p.wait_for_timeout(700)
+    ok("3D: no network: message, detail stays", "nicht laden" in p.inner_text("#toast") and p.is_hidden("#view3d") and p.is_visible("#dname") and "3d" not in p.url, p.inner_text("#toast"))
+    ok("3D: no network: the focus stays on the button", p.evaluate("document.activeElement.id") == "open3d" or BROWSER == "webkit")  # Safari does not focus a clicked button
+    down[0] = False
+    p.click("#open3d"); p.wait_for_timeout(1200)
+    ok("3D: the next tap works", p.is_visible("#v3mode"))
+    q = page(b, hash_=day, prep=sunny, block="**/points.json")
+    q.click("#list .row >> nth=0"); q.wait_for_timeout(500); q.click("#open3d"); q.wait_for_timeout(900)
+    ok("3D: no points: message, detail stays", "vom Stuhl" in q.inner_text("#toast") and q.is_hidden("#view3d") and "3d" not in q.url, q.inner_text("#toast"))
+    q.click("#open3d"); q.wait_for_timeout(500)
+    ok("3D: the chair works without it", q.is_visible("#v3chair") and q.get_attribute("[data-m=chair]", "aria-pressed") == "true")
+    n = page(b, hash_=day, prep=sunny, init="""const g=HTMLCanvasElement.prototype.getContext;HTMLCanvasElement.prototype.getContext=function(k,...a){return k==='webgl2'&&window.__no?null:g.call(this,k,...a)};window.__stub={fail:true};""")
+    n.evaluate("window.__no=true"); n.click("#list .row >> nth=0"); n.wait_for_timeout(500); n.click("#open3d"); n.wait_for_timeout(2500)
+    ok("3D: no WebGL2: kind message, detail stays", "vom Stuhl" in n.inner_text("#toast") and n.is_hidden("#view3d") and n.is_visible("#dname"), n.inner_text("#toast"))
+    if STUB:
+        s = page(b, hash_=day, prep=sunny, init="window.__stub={slow:900}")
+        s.click("#list .row >> nth=0"); s.wait_for_timeout(500); s.click("#open3d"); s.wait_for_timeout(350)
+        ok("3D: says that it loads", "geladen" in s.inner_text("#v3wait"), s.inner_text("#v3wait"))
+        s.screenshot(path=OUT / "v3wait.png")
+        s.keyboard.press("Escape"); s.wait_for_timeout(1300)
+        ok("3D: closed while it loads: nothing stays open", s.evaluate("window.__scenes.open") == 0 and s.is_hidden("#view3d"))
+        s.click("#open3d"); s.wait_for_timeout(1400); s.evaluate("window.__scenes.last.lose()"); s.wait_for_timeout(500)
+        ok("3D: lost context: closed with a message", s.is_hidden("#view3d") and "vom Stuhl" in s.inner_text("#toast") and s.evaluate("window.__scenes.open") == 0)
+    # speed of a drag in both perspectives
+    d = page(b, hash_=day, prep=sunny); d.click("#list .row >> nth=0"); d.wait_for_timeout(500); d.click("#open3d"); d.wait_for_function("window.__app.view && window.__app.view.scene"); d.wait_for_timeout(3500)
+    for mode in ("top", "chair"):
+        d.click(f"[data-m={mode}]"); d.wait_for_timeout(500)
+        r = d.evaluate("""async()=>{const t=[];let a=performance.now();for(let i=0;i<120;i++){__app.setTime(480+i*6,false);await new Promise(requestAnimationFrame);const b=performance.now();t.push(b-a);a=b}t.sort((x,y)=>x-y);return [t[60],t[114]].map(x=>+x.toFixed(1))}""")
+        if BROWSER == "chrome":
+            ok(f"3D: drag, {mode}: median and p95 in ms", r[0] < 20 and r[1] < 40, r)
+        else:
+            print(f"     drag, {mode}: median and p95 in ms", r)
+    # ten times open and close
+    m = page(b, hash_=day, prep=sunny); m.click("#list .row >> nth=0"); m.wait_for_timeout(600)
+    count = "[document.querySelectorAll('canvas').length, document.querySelectorAll('*').length, history.length]"
+    heap = None
+    if BROWSER == "chrome":
+        cdp = m.context.new_cdp_session(m); cdp.send("HeapProfiler.enable")
+        def heap():
+            cdp.send("HeapProfiler.collectGarbage"); m.wait_for_timeout(200)
+            return cdp.send("Runtime.getHeapUsage")["usedSize"] / 1e6
+    sizes, marks = [], []
+    for r in range(11):
+        m.click("#open3d"); m.wait_for_function("window.__app.view && window.__app.view.scene", timeout=20000)
+        m.click("[data-m=chair]"); m.wait_for_timeout(120); m.click("[data-m=top]"); m.wait_for_timeout(120)
+        m.click("#v3close"); m.wait_for_function("!window.__app.view"); m.wait_for_timeout(250)
+        sizes.append(m.evaluate(count))
+        if heap and r in (0, 5, 10):
+            marks.append(round(heap(), 2))
+    ok("3D: 10 x open and close: no canvas, node or history entry left", sizes[0] == sizes[-1], (sizes[0], sizes[-1]))
+    if marks:
+        ok("3D: memory of the page stays", marks[-1] - marks[0] < 1.5, f"MB after 1, 6, 11 times: {marks}")
+    ok("3D: map and errors after that", not m.errs and m.evaluate("!__app.map.getCanvas().getContext('webgl2').isContextLost()"), m.errs)
+
 
 def speed(b):
     for thr in (1, 4):
@@ -486,10 +650,10 @@ def speed(b):
     print("day table:", p.evaluate("(()=>{const t=performance.now();__app.M.day('2027-05-05');return performance.now()-t})()"), "ms; data ready, map ready:", p.evaluate("['data-ready','map-ready'].map(n=>Math.round(performance.getEntriesByName(n)[0].startTime))"), "ms")
 
 
-GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, polish, speed)
+GROUPS = (near_menilmontant, tomorrow_noon, filters, keyboard, failures, various, regressions, new_fields, usertest, last_review, polish, view3d, view3d_errors, speed)
 todo = ARGS[1:]
 if not todo:
-    run = lambda g: subprocess.Popen([sys.executable, __file__, str(OUT / g), "--browser", BROWSER, g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    run = lambda g: subprocess.Popen([sys.executable, __file__, str(OUT / g), "--browser", BROWSER, *(["--stub"] if STUB else []), g], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     bad = 0
     for names in ([f.__name__ for f in GROUPS if f is not speed], ["speed"] if BROWSER == "chrome" else []):
         for g, pr in [(g, run(g)) for g in names]:

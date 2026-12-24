@@ -84,3 +84,23 @@ z15 (1.57) and z14 (3.14). A pixel of z15 and z14 is one of the four pixels belo
 - `shadow-layer.js` (shadow agent): `new ShadowLayer({tilesUrl})`, `.addTo(map, beforeId)`, `.setSun(azimuth, elevation)`,
   `.setVisible(bool)`, `.setTreeStrength(0..1)`, `.remove()`. Draws the real shadows of the visible part of the map.
 - Map library: MapLibre GL JS, vendored in `docs/vendor/`.
+
+## 3D view (optional, loaded only when the user taps "3D")
+- `docs/data/points.json` (`pipeline.venues`): `{"ids": hash as in horizon.json, "points": [[[east, north] × 5], …]}`, metres (true
+  directions) from the `lat`/`lon` of the venue, same order as `venues.json`.
+- `docs/js/scene3d.js`: `openScene(container, {tilesUrl, lat, lon, points, radius = 150, reducedMotion, bare, padding, label}) → Promise<Scene>`.
+  It adds its own canvas and hour labels to `container` and reads heights from `docs/tiles/16`. `bare`: trees without leaves;
+  `padding: {top, right, bottom, left}`: px that the app covers, the first picture leaves them free; `label`: aria-label of the canvas,
+  which takes the keyboard focus. The promise is rejected, and `container` is empty again, if there is no WebGL2, no height data, not
+  enough memory, a lost context or no answer after 30 s; the app then shows the chair. Scene:
+  - `setSun({az, el, state})`: `state` = `sun | tree | shade | night`, taken from the list; it decides the colour of the terrace marker.
+  - `setPath([{az, el, min, state, label}], {bare})`: the run of the sun for the day, in steps of 5 minutes; `label` only on full
+    hours ("14"); `bare` as above, for another day.
+  - `setView({bearing, pitch, distance})`, `getView()`, `resize()`, `destroy()` (frees all GPU and CPU memory, also the GL context).
+  - `onError(callback)`: context lost or not enough memory; the app then closes the view with a message.
+  - Slow graphics: the scene times its frames in motion and lowers its quality in up to 3 steps, never up again (`stats.level`).
+- `docs/js/chair.js`: `drawChair(canvas, {curves: {skyline, roofs, band}, path, now, theme})`: the view from the terrace chair. The skyline is the
+  **median** of the five interpolated profiles (`all` layer; `solid` for "through bare branches"); 255 = always blocked. Only this
+  definition agrees with the list.
+- While the view is open the shadow layer of the map is hidden (`setVisible(false)`), which frees its memory after 2 s.
+- Colours of the sun path and the terrace always come from the list (`model.js` periods), never from the scene.

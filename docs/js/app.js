@@ -30,6 +30,7 @@ const S = {
   ref: null,                            // {lon, lat, name, me}: distances are measured from here
   mid: null,                            // {lon, lat}: middle of the visible map
   street: false,                        // the search box shows the name of a street
+  v3: '', mode: 'top',                  // the 3D view: '' closed, 'top' or 'chair'; mode = the perspective for the next time
   shown: 30, shadows: store.get('shadows') !== '0',
 };
 let M, D, H, map, bar, sheet, shadow = null;
@@ -281,14 +282,15 @@ function frame() {
   bar.own = S.sel >= 0 ? D.raw.subarray(S.sel * STEPS, (S.sel + 1) * STEPS) : null; // the chart belongs to what the sheet shows
   bar.draw();
   document.documentElement.style.setProperty('--now', `${Math.min(100, Math.max(0, ((S.min / STEP - D.k0) / (D.k1 - D.k0)) * 100)).toFixed(2)}%`);
-  paintMarkers(k);
-  if (shadow) {
+  if (!view) paintMarkers(k);
+  if (shadow || view) {
     const a = Math.min(STEPS - 2, Math.floor(S.min / STEP)), f = S.min / STEP - a;
     const turn = ((D.az[a + 1] - D.az[a] + 540) % 360) - 180; // around midnight the azimuth jumps from 360 to 0
-    shadow.setVisible(S.shadows); // the layer draws its own dusk for a low sun
-    shadow.setSun(D.az[a] + turn * f, D.el[a] + (D.el[a + 1] - D.el[a]) * f);
+    const az = D.az[a] + turn * f, el = D.el[a] + (D.el[a + 1] - D.el[a]) * f;
+    shadow?.setVisible(S.shadows && !view); // the layer draws its own dusk for a low sun
+    if (view) view.update({ D, i: S.sel, k, az, el, grey, isToday: S.day === today() }); else shadow.setSun(az, el);
   }
-  if (mapReady) setDusk(map, D.el[k], !!shadow && S.shadows);
+  if (mapReady && !view) setDusk(map, D.el[k], !!shadow && S.shadows);
   // the list and the texts do not need every frame
   const now = performance.now();
   clearTimeout(slowTimer);
@@ -299,7 +301,7 @@ function slow(k, final) {
   if (S.sel >= 0) renderDetail(k, final);
   else { writeHead(headHtml(k)); renderList(k, final); }
   if (final) sheet.grow();
-  if (final) { saveHash(); announce(); labelData(k); shadow?.setTreeStrength(D.leaves ? 0.75 : 0.25); }
+  if (final) { saveHash(); announce(); if (!view) labelData(k); shadow?.setTreeStrength(D.leaves ? 0.75 : 0.25); }
 }
 
 /** Writes the head of the list only when it is new, and keeps the keyboard focus on its button. */
@@ -541,6 +543,7 @@ function showAll() {
 // ---------- selection and address ----------
 function select(i, { fly = true, push = true } = {}) {
   const before = S.sel;
+  if (i < 0) shutView();
   S.sel = i;
   unpick();
   sheet.needed = 0;
@@ -563,50 +566,85 @@ function select(i, { fly = true, push = true } = {}) {
   schedule(true);
 }
 // The address holds place, day and time. An open place is ONE entry on top of the list in the history:
-// Back closes it, closing it in the page goes back, and neither changes the time.
+// Back closes it, closing it in the page goes back, and neither changes the time. The 3D view is one more entry on top of the place.
+// State of an entry: id = open place, v3 = 3D view; pushed: the list lies below, vp: the place without the view lies below.
 let hashTimer, closing = false;
 function hashNow() {
   const p = [];
   if (S.sel >= 0) p.push(`v=${encodeURIComponent(M.venues[S.sel].id).replace(/%2F/g, '/')}`);
   if (!S.follow) p.push(`d=${S.day}`, `t=${hhmm(S.min)}`);
+  if (S.v3 && S.sel >= 0) p.push(`3d=${S.v3 === 'chair' ? 'chair' : 1}`);
   return location.pathname + location.search + (p.length ? `#${p.join('&')}` : '');
 }
-function toHistory(how, pushed) {
-  try { history[how]({ app: true, pushed, id: S.sel >= 0 ? M.venues[S.sel].id : null }, '', hashNow()); } catch { /* Safari: too many calls */ }
+function toHistory(how, pushed, vp = false) {
+  try { history[how]({ app: true, pushed, vp, v3: S.v3, id: S.sel >= 0 ? M.venues[S.sel].id : null }, '', hashNow()); } catch { /* Safari: too many calls */ }
 }
 function writeHash() {
   clearTimeout(hashTimer);
-  if (!closing) toHistory('replaceState', !!history.state?.pushed && S.sel >= 0);
+  if (!closing) toHistory('replaceState', !!history.state?.pushed && S.sel >= 0, !!history.state?.vp && !!S.v3);
 }
 function saveHash() { clearTimeout(hashTimer); hashTimer = setTimeout(writeHash, 300); }
 function pushPlace() {
   clearTimeout(hashTimer);
   if (closing) return; // the way back is not finished; onHistory writes the entry
-  const i = S.sel;
-  S.sel = -1; toHistory('replaceState', false); // the list below gets the present time
+  const i = S.sel, v3 = S.v3;
+  S.sel = -1; S.v3 = ''; toHistory('replaceState', false); // the list below gets the present time
   S.sel = i; toHistory('pushState', true);
+  if (v3) { S.v3 = v3; pushView(); }
+}
+function pushView() {
+  clearTimeout(hashTimer);
+  if (closing) return;
+  const v3 = S.v3, pushed = !!history.state?.pushed;
+  S.v3 = ''; toHistory('replaceState', pushed);
+  S.v3 = v3; toHistory('pushState', pushed, true);
+}
+/** Goes back over the entries of what was just closed in the page. */
+function goBack(n) {
+  if (!n) { writeHash(); return; }
+  closing = true; clearTimeout(hashTimer);
+  history.go(-n);
+  setTimeout(() => { if (closing) { closing = false; writeHash(); } }, 1000); // in case the browser does not answer
 }
 function closePlace() {
   if (S.sel < 0) return;
-  const pushed = history.state?.pushed && !closing;
+  const n = closing ? 0 : !!history.state?.pushed + !!history.state?.vp;
   select(-1);
-  if (pushed) {
-    closing = true; clearTimeout(hashTimer);
-    history.back();
-    setTimeout(() => { if (closing) { closing = false; writeHash(); } }, 1000); // in case the browser does not answer
-  }
+  if (n) goBack(n);
+}
+function closeView() {
+  if (!view) return;
+  const n = closing ? 0 : +!!history.state?.vp;
+  shutView();
+  if (!closing) goBack(n);
 }
 function onHistory(e) {
-  if (closing) { closing = false; if (S.sel >= 0) pushPlace(); else writeHash(); return; }
+  if (closing) { // the entry below is reached; meanwhile the user may have opened something again
+    closing = false;
+    if (S.sel >= 0 && e.state?.id == null) pushPlace(); else if (S.v3 && !e.state?.v3) pushView(); else writeHash();
+    return;
+  }
   if (!e.state?.app) { // a new address typed by hand
     const v = readHash();
     useDay(); countDay();
     if (v !== S.sel) select(v, { push: false }); else schedule(true);
+    showView(readView());
     return;
   }
   const v = e.state.id == null ? -1 : M.venues.findIndex((x) => x.id === e.state.id);
   if (v !== S.sel) select(v, { push: false }); else schedule(true);
+  showView(e.state.v3);
 }
+// Did the browser end the page while the 3D scene was open (memory)? Then the address must not open it again.
+let crashed = false;
+try { crashed = !!sessionStorage.getItem('scene3d'); sessionStorage.removeItem('scene3d'); } catch { /* private mode */ }
+const readView = () => {
+  const view = { 1: 'top', chair: 'chair' }[new URLSearchParams(location.hash.slice(1)).get('3d')] || '';
+  if (view !== 'top' || !crashed) return view;
+  crashed = false;
+  toast(t('heavy3d'), 7000);
+  return 'chair';
+};
 function readHash() {
   const q = new URLSearchParams(location.hash.slice(1));
   const d = q.get('d'), tt = parseHhmm(q.get('t'));
@@ -614,6 +652,59 @@ function readHash() {
   else if (tt != null) { S.day = today(); S.min = tt; S.follow = false; }
   else setNow();
   return findId(M.venues, q.get('v'));
+}
+
+// ---------- 3D view ----------
+let view = null, viewTurn = 0, viewTries = 0;
+/** Nothing of the 3D view is loaded before this call. push: a new entry in the history. */
+async function openView({ push = true, mode = S.mode } = {}) {
+  if (view || S.sel < 0) return;
+  const turn = ++viewTurn, b = $('open3d'), busy = (on) => b.setAttribute('aria-busy', String(on));
+  if (!push) S.v3 = mode; // the address already says so
+  busy(true);
+  let m;
+  try { m = await import(viewTries ? `./view3d.js?try=${viewTries}` : './view3d.js'); } catch (e) { // a browser may remember a failed import
+    console.warn('3D view:', e.message);
+    viewTries++; busy(false);
+    if (turn === viewTurn) { S.v3 = ''; saveHash(); toast(t('fail3d'), 5000); }
+    return;
+  }
+  busy(false);
+  if (turn !== viewTurn || S.sel < 0) return;
+  unpick();
+  const el = $('view3d');
+  el.hidden = false;
+  document.body.classList.add('v3');
+  S.v3 = mode;
+  view = new m.View3D(el, {
+    model: M, base: document.baseURI, mode, onTime: setTime, onClose: closeView,
+    onMode: (x) => { S.v3 = S.mode = x; saveHash(); },
+    onFail: () => { S.mode = 'chair'; closeView(); toast(t('failTop'), 6500); }, // the chair needs no WebGL
+  });
+  covered();
+  if (push) pushView();
+  frame();
+  $('v3name').focus({ preventScroll: true });
+}
+/** What the view covers must not get the focus: on a phone everything but the time bar. */
+function covered() {
+  $('map').inert = !!view;
+  for (const id of ['top', 'sheet']) $(id).inert = !!view && !sheet.wide.matches;
+}
+function shutView() {
+  viewTurn++; S.v3 = '';
+  if (!view) return;
+  view.destroy(); view = null;
+  $('view3d').hidden = true;
+  document.body.classList.remove('v3');
+  covered();
+  schedule(true);
+  $('open3d')?.focus({ preventScroll: true });
+}
+function showView(mode) {
+  if (!mode || S.sel < 0) shutView();
+  else if (view) view.setMode(mode);
+  else openView({ push: false, mode });
 }
 
 // ---------- search ----------
@@ -695,10 +786,10 @@ function locate() {
 }
 
 let toastTimer;
-function toast(s) {
+function toast(s, ms = 3200) {
   $('toast').textContent = s; $('toast').classList.add('on');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $('toast').classList.remove('on'), 3200);
+  toastTimer = setTimeout(() => $('toast').classList.remove('on'), ms);
 }
 
 // ---------- texts that do not change with the time ----------
@@ -736,6 +827,7 @@ function events() {
     if (go) { const [d, m] = go.dataset.go.split('|'); setDay(d, +m); }
     else if (e.target.closest('[data-near]')) reveal(+e.target.closest('[data-near]').dataset.near);
     else if (e.target.closest('[data-all]')) showAll();
+    else if (e.target.closest('#open3d')) openView();
     else if (e.target.closest('#back')) closePlace();
     else if (e.target.closest('#share')) share();
   });
@@ -781,13 +873,14 @@ function events() {
   about.addEventListener('click', (e) => {
     const l = e.target.closest('[data-lang]');
     if (e.target === about || e.target.closest('[data-close]')) about.close();
-    else if (l) { store.set('lang', l.dataset.lang); setLang(l.dataset.lang); texts(); listEl = null; $('scroll').innerHTML = ''; $('days').hidden = true; schedule(true); about.innerHTML = V.aboutHtml(M.areas, M.generated); about.querySelector(`[data-lang=${getLang()}]`).focus(); }
+    else if (l) { store.set('lang', l.dataset.lang); setLang(l.dataset.lang); texts(); listEl = null; $('scroll').innerHTML = ''; $('days').hidden = true; schedule(true); if (view) { const mode = S.v3; shutView(); openView({ push: false, mode }); } about.innerHTML = V.aboutHtml(M.areas, M.generated); about.querySelector(`[data-lang=${getLang()}]`).focus(); }
   });
   addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || about.open) return;
     if (unpick()) return;
-    if (!$('days').hidden) { closeDays(); $('day').focus(); } else closePlace();
+    if (!$('days').hidden) { closeDays(); $('day').focus(); } else if (view) closeView(); else closePlace();
   });
+  sheet.wide.addEventListener('change', covered);
   addEventListener('popstate', onHistory);
   addEventListener('online', () => { wx.next = 0; tick(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
@@ -797,7 +890,7 @@ async function share() {
   writeHash();
   const v = M.venues[S.sel];
   // a shared place always carries the time, also when the page shows "now"
-  const url = location.href.split('#')[0] + `#v=${encodeURIComponent(v.id).replace(/%2F/g, '/')}&d=${S.day}&t=${hhmm(S.min)}`;
+  const url = location.href.split('#')[0] + `#v=${encodeURIComponent(v.id).replace(/%2F/g, '/')}&d=${S.day}&t=${hhmm(S.min)}${view ? `&3d=${S.v3 === 'chair' ? 'chair' : 1}` : ''}`;
   if (navigator.share && matchMedia('(pointer: coarse)').matches) { try { await navigator.share({ title: v.name, url }); } catch { /* cancelled */ } return; }
   try { await navigator.clipboard.writeText(url); toast(t('copied')); } catch { toast(url); }
 }
@@ -840,7 +933,7 @@ async function start() {
   H = new Hours(M.venues);
   inView = new Uint8Array(M.n).fill(1);
   bar = new TimeBar($('bar'), setTime);
-  const v = readHash();
+  const v = readHash(), v3 = readView();
   useDay();
   initMap();
   updateView(true);
@@ -855,8 +948,9 @@ async function start() {
   if (v >= 0) {
     if (map) map.jumpTo({ center: [M.venues[v].lon, M.venues[v].lat], zoom: 16.6 });
     select(v, { push: false });
+    if (v3) openView({ push: false, mode: v3 });
   }
   // for the tests in tools/
-  window.__app = { S, M, wx, H, map, setTime, setDay, get D() { return D; }, get codes() { return mapCodes; } };
+  window.__app = { S, M, wx, H, map, setTime, setDay, get D() { return D; }, get codes() { return mapCodes; }, get view() { return view; } };
 }
 start();

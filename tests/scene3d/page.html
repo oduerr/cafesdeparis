@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>scene3d test page</title>
+<style>html,body,#box{margin:0;height:100%;background:#f3ede0;overflow:hidden}</style>
+<div id="box"></div>
+<script type="module">
+// ?i=<index of the place>&day=2027-03-21&min=875
+import { loadModel, Day, PARIS, STEP, MIN_ELEVATION } from '/docs/js/model.js';
+import { openScene } from '/docs/js/scene3d.js';
+const q = new URLSearchParams(location.search);
+const base = new URL('/docs/data/', location.href);
+const model = window.model = await loadModel(base);
+const points = window.points = (await (await fetch(new URL('points.json', base))).json()).points;
+const NAMES = ['shade', 'shade', 'tree', 'sun', 'night'];
+window.days = {};
+window.day = (d) => window.days[d] ||= new Day(model, d);
+window.at = (i, d, min) => {
+  const D = day(d), k = Math.round(min / STEP);
+  return { az: D.az[k], el: D.el[k], state: NAMES[D.code(i, k)] };
+};
+window.path = (i, d) => {
+  const D = day(d), out = [];
+  for (let k = 0; k < 288; k++) if (D.el[k] > 0) out.push({ az: D.az[k], el: D.el[k], min: k * STEP, state: NAMES[D.code(i, k)], label: k % 12 ? undefined : String(k / 12) });
+  return out;
+};
+window.open3d = async (i, d, min, options = {}) => {
+  const v = model.venues[i];
+  const s = window.scene = await openScene(document.getElementById('box'), { tilesUrl: '/docs/tiles/', lat: v.lat, lon: v.lon, points: points[i], reducedMotion: true, ...options });
+  s.onError((m) => console.error('scene', m));
+  s.setPath(path(i, d), { bare: !day(d).leaves });
+  s.setSun(at(i, d, min));
+  return s.stats;
+};
+window.still = () => new Promise((ok) => { const f = () => (window.scene.stats.still ? ok(window.scene.stats) : setTimeout(f, 30)); setTimeout(f, 60); });
+window.ready = true;
+if (q.has('i')) { await open3d(+q.get('i'), q.get('day') || '2027-03-21', +(q.get('min') || 875)); }
+</script>
